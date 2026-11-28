@@ -244,6 +244,7 @@ t.run("(e) no notice for the user's own", function()
   local clock = NOW
   ui.clock = function() return clock end
   ui.run = { sid = "own-notice-test", state = s }
+  ui._ctl_reason_wait = 0 -- 数だけを増やす試験なので、理由の行を待たせない
   require("agentmap.config").setup({ controls = { notify = "all" } })
   t.eq(ui.notify_controls(), 0, "最初の 1 回は数を覚えるだけ")
   -- 本人の操作を増やす：関門の「直す」・修正指示・従わずに終わった指示

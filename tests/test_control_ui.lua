@@ -279,6 +279,8 @@ t.run("bounce notices", function()
   ui.open_map(r3)
   local clock = 1790600000
   ui.clock = function() return clock end
+  local saved_wait = ui._ctl_reason_wait
+  ui._ctl_reason_wait = 0 -- 数だけを増やす試験なので、理由の行を待たせない（待つ動きは最後に確かめる）
   local key = "a1\0protect-folders\0c0ffee02-0000-4000-8000-000000000002"
   local function bump(n)
     s.control_counts[key].b = s.control_counts[key].b + n
@@ -337,6 +339,16 @@ t.run("bounce notices", function()
   s.ctl_rev = s.ctl_rev + 1
   notes = {}
   t.eq(ui.notify_controls(), 0, "bounce（既定）では判定なしは知らせない")
+  -- 数（.cnt）が理由の行より先に届いたとき：1 回だけ待ち、次の呼び出しで知らせる
+  ui._ctl_reason_wait = 600
+  clock = clock + 10
+  notes = {}
+  bump(1)
+  t.eq(ui.notify_controls(), 0, "理由の行がまだ → 待つ")
+  t.eq(#notes, 0, "待っている間は何も出ない")
+  t.eq(ui.notify_controls(), 1, "待った後は（行が来なくても）1 回知らせる")
+  t.ok(noted(bounced), "待った後の知らせの文")
+  ui._ctl_reason_wait = saved_wait
 end)
 
 -- 12. prune / theme が無いときは何も足さない

@@ -1,4 +1,4 @@
-# Demo GIF for the README (v0.1.2). Recorded with vhs (https://github.com/charmbracelet/vhs)
+# Demo GIF for the README (v0.2.0). Recorded with vhs (https://github.com/charmbracelet/vhs)
 # from replayed, made-up hook records: no Claude Code, nothing personal on screen.
 #
 #   bash demo/record.sh        (runs vhs in docker; see the comments there)
@@ -31,9 +31,9 @@
 Output demo/agentmap.gif
 
 Set Shell "bash"
-Set FontSize 13
-Set Width 1600
-Set Height 640
+Set FontSize 12
+Set Width 1400
+Set Height 1000
 Set Padding 12
 Set Framerate 12
 Set TypingSpeed 80ms
@@ -101,3 +101,16 @@ Sleep 300ms
 # Scroll the map back to the left edge (the side view had pushed it sideways)
 Type "0"
 Sleep 13s
+
+# Controls (0.2.0): the Tests box has `✓1 ✗1` on its bottom edge. `4` opens it, `c` lists what
+# checked it, `f` keeps the bounced ones, Enter shows the check, what it looked at and the reason
+Type "4"
+Sleep 1.5s
+Type "c"
+Sleep 2.5s
+Type "f"
+Sleep 1s
+Enter
+Sleep 400ms
+Enter
+Sleep 7s

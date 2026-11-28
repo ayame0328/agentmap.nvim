@@ -3,6 +3,20 @@
 All notable changes are listed here. Records written by older versions stay readable: when the
 state cache version changes, the cache is rebuilt from `hooks.jsonl` on the next open.
 
+## [0.2.1] - 2026-11-28
+
+### Fixed
+
+- The notice for a bounce by a wrapped check said "(the hook gave no reason)", or repeated the reason
+  of the bounce before it, when the count was read before the record that carries the reason. The
+  notice now waits once (0.6 s) for that record.
+
+### Changed
+
+- The demo GIF is recorded with 0.2: the top-to-bottom map, and a check that bounces a delete
+  (`demo/replay.py` runs `examples/hooks/protect-folders.py` through the wrapper).
+- Tests pass on macOS (a temp folder behind a symlink, variables Python adds to the environment).
+
 ## [0.2.0] - 2026-11-28
 
 ### Added

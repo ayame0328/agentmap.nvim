@@ -2,10 +2,9 @@
 
 See what your Claude Code agents are doing, as a live map inside Neovim.
 
-![agentmap.nvim: agents run; one is paused from the map and resumed with an instruction that reaches it when it tries to finish, then it is held at the gate; it stops to ask and the human check turns from purple to green](demo/agentmap.gif)
+![agentmap.nvim: agents run; one is paused from the map and resumed with an instruction that reaches it when it tries to finish, then it is held at the gate; it stops to ask and the human check turns from purple to green; at the end a check bounces a delete and the map shows which check and why](demo/agentmap.gif)
 
-*The demo replays made-up records (`demo/`); no real session is shown. It was recorded with 0.1,
-so its map flows left to right (`direction = "right"` since 0.2.0).*
+*The demo replays made-up records (`demo/`); no real session is shown.*
 
 Claude Code can start sub-agents, and those can start their own. agentmap.nvim draws that
 work as a map from `START` through stages to `END`: who started whom, what is running, what

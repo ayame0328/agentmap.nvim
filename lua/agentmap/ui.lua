@@ -3060,6 +3060,8 @@ function M._seed_controls(box)
   ctl_seen[sid] = { primed = false, rows = snap, queue = { n = 0 } }
 end
 
+M._ctl_reason_wait = 600 -- ms: how long a notice waits for the line that carries the reason (0 = no wait; tests)
+
 --- Notify (controls.notify = "bounce": bounces only, "all": also no-verdict) the controls that were added since
 --- the last call, at most once every 5 seconds; what comes in between is folded into the next notice as
 --- "(+n more)". AgentMap's own gate / steer Fix is the user's own action and is not notified. The first call
@@ -3085,7 +3087,7 @@ function M.notify_controls()
         local du = (tonumber(r.unknown) or 0) - (tonumber(o.unknown) or 0)
         if db > 0 and cfg.notify then
           st.queue.n = st.queue.n + db
-          st.queue.e = { box = box, row = r, class = "block" }
+          st.queue.e = { box = box, row = r, class = "block", key = key, old_ts = o.last_ts }
         end
         if du > 0 and cfg.notify == "all" then
           st.queue.n = st.queue.n + du
@@ -3110,6 +3112,20 @@ function M.notify_controls()
     return 0
   end
   local e, more = st.queue.e, st.queue.n - 1
+  -- 包み越しの検査は、数（.cnt）が理由の入った行より先に読まれることがある。その行を 1 回だけ待つ
+  -- （待たないと「理由が書かれていません」や、1 つ前の跳ね返しの理由で知らせてしまう）
+  if e.class == "block" and e.key ~= nil then
+    local cur = snap[e.box] and snap[e.box][e.key]
+    if cur then e.row = cur end
+    local wait = tonumber(M._ctl_reason_wait) or 0
+    if wait > 0 and e.row.wrapped and e.row.last_ts == e.old_ts and not st.queue.waited then
+      st.queue.waited = true
+      vim.defer_fn(function()
+        if M.run and M.run.sid == sid then pcall(M.notify_controls) end
+      end, wait)
+      return 0
+    end
+  end
   st.queue = { n = 0 }
   st.last = now
   local mod = ctl_view()

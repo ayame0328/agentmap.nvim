@@ -16,6 +16,9 @@ appended to a minimal transcript (the parent's, or the sub-agent's), so the deta
 can show the model and the progress notes; agent-<id>.meta.json is written at each
 SubagentStart, as Claude Code does. Without --claude-dir none of these files are written.
 
+A hook line may carry "check": {"name": ..., "hook": <path in the repo>}: that check hook is run
+through bin/agentmap-wrap with the same payload first (the controls on the map, 0.2.0).
+
 Everything in the scenario is made up: the project is /home/user/work/invoices and
 nothing personal is involved.
 
@@ -33,6 +36,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 COLLECTOR = os.path.join(REPO, "bin", "agentmap-collect")
+WRAP = os.path.join(REPO, "bin", "agentmap-wrap")
 
 SESSION = "d3m0d3m0-0000-4000-8000-000000000001"
 CWD = "/home/user/work/invoices"
@@ -91,6 +95,15 @@ def run_hooks(python, root, ev, data):
         return time.monotonic() - t0
     subprocess.run([python, COLLECTOR, "--root", root], input=data, check=False)
     return time.monotonic() - t0
+
+
+def run_check(python, root, check, data):
+    """Run a check hook through bin/agentmap-wrap, as a hook registered with :AgentMapWrap would run
+    before this tool call (0.2.0). The wrapper records the verdict and the reason; the demo ignores
+    the answer, the scenario already says what the agent does next."""
+    hook = "%s %s" % (python, os.path.join(REPO, check["hook"]))
+    subprocess.run([python, WRAP, "--root", root, "--name", check["name"], "--", hook],
+                   input=data, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def payload(line):
@@ -184,6 +197,8 @@ def main():
             if args.claude_dir:
                 write_meta(ev.get("agent_id"), pre, models.get(pre["ev"].get("tool_use_id")))
         p = payload(line)
+        if line.get("check"):
+            run_check(args.python, args.root, line["check"], json.dumps(p, ensure_ascii=False).encode("utf-8"))
         blocked = run_hooks(args.python, args.root, p, json.dumps(p, ensure_ascii=False).encode("utf-8"))
         if blocked > 0.5:
             # a pause held the hook: the rest of the scenario happens that much later, as it would

@@ -70,7 +70,12 @@ end
 for _, lhs in ipairs({ "<leader>aa", "<leader>ar", "<leader>ae" }) do
   ok(vim.fn.maparg(lhs, "n") == "", "既定でグローバルキーを作らない: " .. lhs)
 end
-local desc = vim.api.nvim_get_commands({})["AgentMap"].definition
+-- 0.13 からは説明が desc に入り、definition は Lua のコマンドでは空になる
+local function cmd_desc(name)
+  local c = vim.api.nvim_get_commands({})[name] or {}
+  return (c.desc ~= nil and c.desc ~= "") and c.desc or c.definition
+end
+local desc = cmd_desc("AgentMap")
 ok(desc == "AgentMap: open the map of the latest prompt ([session_id [prompt_id]])", "コマンドの説明は英語: " .. tostring(desc))
 
 -- 記録が空のとき :AgentMap は知らせるだけ
@@ -113,6 +118,8 @@ ok(text:find('"keep": "me"', 1, true) ~= nil, "元の設定が残っている")
 -- :checkhealth agentmap
 local okh, eh = pcall(vim.cmd, "checkhealth agentmap")
 ok(okh, ":checkhealth agentmap がエラー: " .. tostring(eh))
+-- 0.13 からは点検が後から非同期に書き込まれる。書き終わる（書き込み不可になる）まで待つ
+vim.wait(10000, function() return not vim.bo.modifiable end, 20)
 local body = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 ok(body:find("agentmap", 1, true) ~= nil, "health の画面に agentmap がある")
 ok(body:find("Hooks are registered in", 1, true) ~= nil, "health が登録済みと言う")
@@ -158,7 +165,10 @@ cat > "$work/check_ja.lua" <<LUA
 local L = dofile("$work/lib.lua")
 local ok = L.ok
 -- 説明に 0x80 を含む文字（「一」など）があると nvim_get_commands が崩して返すので、含まない説明で比べる
-local function desc() return vim.api.nvim_get_commands({})["AgentMapRefresh"].definition end
+local function desc()
+  local c = vim.api.nvim_get_commands({})["AgentMapRefresh"] or {}
+  return (c.desc ~= nil and c.desc ~= "") and c.desc or c.definition
+end
 ok(desc() == "AgentMap：読み直す", "plugin/ が vim.g.agentmap_lang で説明を付ける: " .. desc())
 pcall(vim.cmd, "AgentMap")
 ok(L.last():find("^AgentMap: 記録された run がありません。") ~= nil, "知らせも日本語: " .. L.last())

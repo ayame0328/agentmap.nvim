@@ -17,6 +17,10 @@
 --    :AgentMapPause <index|id> [next|stop]  pause an agent at its next tool call / only at its end
 --    :AgentMapResume <index|id>          resume a paused agent (a gate: let it pass)
 --    :AgentMapGate [on|off]              gate of the run on screen on / off (no argument: toggle)
+--    :AgentMapControls [n|id|run]        what let an agent through, bounced it or held it, and why
+--    :AgentMapWrap [name] {command}      print a check hook's command wrapped for that record (writes no file)
+--    :AgentMapPrune [days]               delete old run records (only when lua/agentmap/prune.lua exists)
+--    :AgentMapColors                     the map's colors and roles (only when lua/agentmap/theme.lua exists)
 -- ============================================================
 local M = {}
 
@@ -206,6 +210,8 @@ local function start_watch(run)
       steps_changed = ok and r == true
     end
     local changed = events.poll(ui.run) or steps_changed
+    -- 跳ね返されたときの知らせ（DESIGN-v0.2-controls §6.5。5 秒に 1 回まで）
+    if ui.notify_controls then pcall(ui.notify_controls) end
     -- ROOT のモデル名など、hooks に無い情報を Claude のファイルから補う（見つかったときだけ記録）
     if events.enrich then
       local ok, more = pcall(events.enrich, ui.run)
@@ -352,6 +358,9 @@ function show(run, flow_id)
   local events = try("agentmap.events")
   if events and events.enrich then pcall(events.enrich, run) end
   ui.open_map(run, flow_id)
+  -- 古い run の記録の自動削除（retention.days を書いた人だけ。1 日 1 回。prune.lua が無ければ何もしない）
+  local prune = try("agentmap.prune")
+  if prune and type(prune.auto) == "function" then pcall(prune.auto) end
   -- 今見せているもの（あとから始まった流れと比べる基準）
   local st, util, store = try("agentmap.state"), try("agentmap.util"), try("agentmap.store")
   local f = flow_id and st and st.flow_of(run.state, flow_id)
@@ -696,6 +705,72 @@ function M.gate(arg)
   return ui.toggle_gate(on)
 end
 
+--- Show the controls of an agent (index, "ROOT" or id; no argument = the box under the cursor) or of the whole
+--- run (`run`): what let it through, bounced it or held it, and why. See :h agentmap-controls.
+---@param arg? string
+function M.controls(arg)
+  ensure_setup()
+  local ui = ensure_open()
+  if not ui then return end
+  arg = vim.trim(tostring(arg or ""))
+  if arg:lower() == "run" then return ui.controls_run() end
+  local id
+  if arg == "" then
+    id = ui.current_id() or "ROOT"
+  else
+    id = find_agent(ui, arg)
+    if not id then return end
+  end
+  return ui.controls(id)
+end
+
+--- 最初の語が検査の名前か（2 語以上あり、名前に使える字だけで、PATH にあるプログラムでもパスでもない）
+local function wrap_split(args)
+  args = vim.trim(args or "")
+  local first, rest = args:match("^(%S+)%s+(.+)$")
+  if first and first:match("^[%w%._%-]+$") and #first <= 40 and vim.fn.executable(first) == 0 then
+    return first, vim.trim(rest)
+  end
+  return nil, args
+end
+M._wrap_split = wrap_split
+
+--- Print the command that runs a check hook through bin/agentmap-wrap, and put it in the + register.
+--- agentmap does not write settings.json: replace the hook's "command" with it yourself.
+--- `:AgentMapWrap [name] {command…}`; name defaults to the file name of the command's first word.
+---@param args string the command line after :AgentMapWrap
+---@return string|nil the wrapped command
+function M.wrap(args)
+  ensure_setup()
+  local name, real = wrap_split(args)
+  if real == "" then
+    notify(tr("init.wrap_usage"), vim.log.levels.WARN)
+    return nil
+  end
+  local hooks = need("agentmap.hooks")
+  local cmd, err = hooks.wrap_command(real, { name = name })
+  if not cmd then
+    notify(tr(err == "python" and "init.wrap_no_python" or "init.wrap_usage"), vim.log.levels.WARN)
+    return nil
+  end
+  local shown = name or (hooks._wrap_name and hooks._wrap_name(nil, real)) or "hook"
+  local entry = vim.json.encode({ type = "command", command = cmd }):gsub("\\/", "/")
+  local ok = pcall(vim.fn.setreg, "+", cmd)
+  if ok then ok = vim.fn.getreg("+") == cmd end
+  pcall(vim.fn.setreg, '"', cmd)
+  vim.notify(table.concat({
+    "AgentMap: " .. tr("init.wrap_result", { name = shown }),
+    "",
+    cmd,
+    "",
+    tr("init.wrap_entry"),
+    entry,
+    "",
+    ok and tr("ui.wrap_copied") or tr("init.wrap_unnamed"),
+  }, "\n"), vim.log.levels.INFO)
+  return cmd
+end
+
 --- Neovim を閉じるとき：pause.release_on_exit = true の人だけ、見ている run の止まれを全部解く
 --- （既定 false：止めたまま。hook が自分の期限で再開する。付録 D の Q14）
 function M._on_exit()
@@ -773,7 +848,13 @@ local function complete_review(arglead, cmdline)
   return {}
 end
 
---- Register the 12 user commands (also called from plugin/agentmap.lua). Re-registering is harmless.
+--- lua/agentmap/<name>.lua があるか（読み込まずに確かめる）
+local function has_module(name)
+  if package.loaded["agentmap." .. name] then return true end
+  return #vim.api.nvim_get_runtime_file("lua/agentmap/" .. name .. ".lua", false) > 0
+end
+
+--- Register the user commands (also called from plugin/agentmap.lua). Re-registering is harmless.
 --- Descriptions are translated at the moment of registration (setup() registers them again).
 function M.commands()
   if not did_setup then
@@ -822,6 +903,26 @@ function M.commands()
   cmd("AgentMapGate", guard(function(o) M.gate(o.fargs[1]) end), { nargs = "?", complete = function(arglead)
     return vim.tbl_filter(function(f) return f:find(arglead, 1, true) == 1 end, { "on", "off" })
   end, desc = tr_or("init.cmd_gate", "AgentMap: gate on/off for this run") })
+  cmd("AgentMapControls", guard(function(o) M.controls(o.args) end), { nargs = "?", complete = function(arglead)
+    return vim.tbl_filter(function(f) return f:find(arglead, 1, true) == 1 end, { "run", "ROOT" })
+  end, desc = tr("init.cmd_controls") })
+  cmd("AgentMapWrap", guard(function(o) M.wrap(o.args) end),
+    { nargs = "+", complete = "shellcmd", desc = tr("init.cmd_wrap") })
+  -- 記録の削除（W4）と配色（W5）は、そのモジュールがあるときだけ登録する。
+  -- 起動を重くしないよう、ここではファイルがあるかだけを見て、読み込むのはコマンドを使ったとき
+  if has_module("prune") then
+    -- 日数の読み取りと確認は prune.command が行う（`!` 付きでも必ず 1 回聞く）
+    cmd("AgentMapPrune", guard(function(o)
+      local prune = need("agentmap.prune")
+      if type(prune.command) == "function" then prune.command({ args = o.args, bang = o.bang }) end
+    end), { nargs = "?", bang = true, desc = tr("init.cmd_prune") })
+  end
+  if has_module("theme") then
+    cmd("AgentMapColors", guard(function()
+      local theme = need("agentmap.theme")
+      if type(theme.show) == "function" then theme.show() end
+    end), { nargs = 0, desc = tr("init.cmd_colors") })
+  end
 end
 
 local function keymaps()
@@ -851,6 +952,15 @@ function M.setup(opts)
     -- 止まっている箱の橙（AgentMapPaused）は graph が定義する（W2。無ければ何もしない）
     local g = try("agentmap.graph")
     if g and type(g.setup_highlights) == "function" then pcall(g.setup_highlights) end
+    -- 配色（theme / colors。付録 F）は最後に上書きする。theme.lua が無ければ何もしない。
+    -- 既定（theme = "default"・colors が空）では apply() は何もしないので、起動時に読み込まない
+    local cc = config.get()
+    local chosen = (cc.theme ~= nil and cc.theme ~= "default")
+      or (type(cc.colors) == "table" and next(cc.colors) ~= nil)
+    if chosen or package.loaded["agentmap.theme"] then
+      local th = try("agentmap.theme")
+      if th and type(th.apply) == "function" then pcall(th.apply) end
+    end
   end
   hl()
   vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = hl })

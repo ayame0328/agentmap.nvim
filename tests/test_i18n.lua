@@ -302,4 +302,44 @@ t.matches(en["detail.steer_not_held_hb"], "^NOT HELD %(hand%-back", "NOT HELD (h
 t.matches(en["detail.steer_delivered_hb_deny"], "may be ignored", "deny は無視されることがあると言う")
 t.matches(ja["detail.steer_delivered_hb_deny"], "無視されることがある", "ja: deny")
 
+-- 制御（DESIGN-v0.2-controls 付録 A）：鍵が en と ja の両方にある・差し込み口
+local CTL_KEYS = {
+  "graph.legend_controls", "graph.legend_controls_label", "graph.header_controls", "detail.controls_title", "detail.controls_summary", "detail.controls_hint",
+  "detail.controls_more", "detail.controls_why", "detail.controls_no_reason", "detail.controls_passes", "detail.controls_none",
+  "controls.title_box", "controls.title_run", "controls.running", "controls.by_control", "controls.events", "controls.where",
+  "controls.settings_hooks", "controls.wrapped", "controls.not_wrapped", "controls.not_wrapped_note", "controls.passes_not_listed",
+  "controls.dropped", "controls.truncated", "controls.filter_all", "controls.filter_block", "controls.filter_unknown",
+  "controls.kind_hook", "controls.kind_permission", "controls.kind_agentmap", "controls.by_auto_mode", "controls.by_user",
+  "controls.by_rule", "controls.by_other", "controls.item_when", "controls.item_agent", "controls.item_control",
+  "controls.item_looked", "controls.item_verdict", "controls.item_why", "controls.item_effect", "controls.item_source",
+  "controls.item_note", "controls.took", "controls.tool_unknown", "controls.via_exit2", "controls.via_exit0", "controls.via_exit",
+  "controls.via_json_deny", "controls.via_json_ask", "controls.via_json_allow", "controls.via_decision_block",
+  "controls.via_continue_false", "controls.via_request_deny", "controls.via_request_allow", "controls.via_json",
+  "controls.via_signal", "controls.via_spawn", "controls.effect_not_run", "controls.effect_let_through",
+  "controls.effect_unchecked_error", "controls.effect_unchecked_timeout", "controls.effect_kept_working",
+  "controls.effect_told_after", "controls.effect_prompt_blocked", "controls.effect_asked", "controls.effect_cancelled",
+  "controls.effect_waiting", "controls.effect_went_on", "controls.effect_not_held", "controls.source_wrap",
+  "controls.source_hook", "controls.source_transcript", "controls.source_state", "controls.note_answer", "controls.note_exit2",
+  "controls.timeout_reason", "ui.controls_bounced", "ui.controls_more", "ui.wrap_copied", "keymaps.help_controls",
+  "keymaps.help_controls_run", "export.h_controls", "export.ov_controls_label",
+  "health.wrap_ok", "health.wrap_missing", "health.wrap_selftest_ok", "health.wrap_selftest_bad", "health.wrapped_hook",
+  "health.wrapped_not_exec", "health.wrapped_root_differs", "health.wrapped_dup_name", "health.wrapped_async",
+  "health.not_wrapped", "health.permission_denied_ok", "health.permission_denied_missing", "health.controls_transcript_off",
+}
+local miss4 = {}
+for _, k in ipairs(CTL_KEYS) do
+  if en[k] == nil or ja[k] == nil then miss4[#miss4 + 1] = k end
+end
+t.eq(miss4, {}, "制御の付録 A の鍵が en と ja の両方にある")
+local CTL_HOLES = {
+  ["graph.header_controls"] = { "marks" }, ["detail.controls_summary"] = { "block", "pass", "unknown" },
+  ["detail.controls_more"] = { "n" }, ["controls.title_box"] = { "label" }, ["controls.running"] = { "n" },
+  ["controls.timeout_reason"] = { "s" }, ["ui.controls_bounced"] = { "label", "reason", "who" }, ["ui.controls_more"] = { "n" },
+  ["controls.via_signal"] = { "n" }, ["controls.took"] = { "ms" },
+}
+for k, want in pairs(CTL_HOLES) do t.eq(holes(en[k]), want, k .. " の差し込み口") end
+t.eq(en["graph.legend_controls"], "✓ passed  ✗ bounced  ? no verdict", "凡例の英語")
+t.eq(ja["graph.legend_controls"], "✓ 通過  ✗ 跳ね返し  ? 判定なし", "凡例の日本語")
+t.matches(en["detail.footer"], "c controls", "footer に c controls")
+
 t.done()

@@ -140,6 +140,39 @@ function M.size(run_dir, name)
   return st and st.size or 0
 end
 
+--- Size and age of one run folder, without following symbolic links (used by prune.lua).
+--- `bytes` sums the regular files under `dir` (a link counts as the link itself, its target is
+--- never visited). `mtime` is the newer of hooks.jsonl / events.jsonl; when neither exists it falls
+--- back to the folder's own mtime. Returns nil when `dir` is missing or is not a real directory.
+---@param dir string
+---@return { bytes: integer, mtime: number, hooks_mtime?: number, events_mtime?: number, link: boolean }|nil
+function M.run_stat(dir)
+  local top = uv.fs_lstat(dir)
+  if not top or top.type ~= "directory" then return nil end
+  local bytes, link = 0, false
+  local function walk(d, depth)
+    if depth > 32 then return end
+    for _, e in ipairs(list_dir(d)) do
+      local p = d .. "/" .. e.name
+      local st = uv.fs_lstat(p)
+      if st then
+        if st.type == "directory" then
+          walk(p, depth + 1)
+        else
+          if st.type == "link" then link = true end
+          bytes = bytes + (st.size or 0)
+        end
+      end
+    end
+  end
+  walk(dir, 0)
+  local mh = mtime_of(dir .. "/hooks.jsonl")
+  local me = mtime_of(dir .. "/events.jsonl")
+  local m = math.max(mh or 0, me or 0)
+  if m == 0 then m = top.mtime.sec + (top.mtime.nsec or 0) / 1e9 end
+  return { bytes = bytes, mtime = m, hooks_mtime = mh, events_mtime = me, link = link }
+end
+
 --- review_log.jsonl（判定ログ）に 1 行
 function M.append_review_log(entry)
   local s = util.json_encode(entry)

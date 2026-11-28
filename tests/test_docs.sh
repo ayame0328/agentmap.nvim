@@ -6,6 +6,9 @@
 #      (found in the final check before v0.1.0).
 #   2. Every :AgentMap* command named in README.md, README.ja.md and doc/agentmap.txt is
 #      registered by lua/agentmap/init.lua, and every registered command is named in README.md.
+#   3. README.md and README.ja.md have the same sections: the same number of "## " and "### "
+#      headings and of code blocks, every command in README.md is also in README.ja.md, and every
+#      ```json block in README.md parses (python3 -m json.tool, skipped without python3).
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/.." && pwd)"
@@ -40,5 +43,29 @@ for c in $registered; do
   fi
 done
 echo "  OK: README.md names every registered command ($(printf '%s\n' "$registered" | wc -l | tr -d ' '))"
+
+# 3. README.md <-> README.ja.md
+for pat in '^## ' '^### ' '^```'; do
+  en="$(grep -c "$pat" "$root/README.md")"; ja="$(grep -c "$pat" "$root/README.ja.md")"
+  if [ "$en" != "$ja" ]; then
+    echo "  NG: README.md has $en lines matching '$pat', README.ja.md has $ja"; fail=1
+  fi
+done
+for c in $(grep -oE ':AgentMap[A-Za-z]*' "$root/README.md" | sort -u); do
+  if ! grep -q -- "$c" "$root/README.ja.md"; then
+    echo "  NG: README.ja.md does not mention $c"; fail=1
+  fi
+done
+echo "  OK: README.md and README.ja.md have the same headings, code blocks and commands"
+if command -v python3 >/dev/null 2>&1; then
+  n=0
+  while IFS= read -r -d '' block; do
+    n=$((n+1))
+    if ! printf '%s' "$block" | python3 -m json.tool >/dev/null 2>&1; then
+      echo "  NG: README.md: json block $n does not parse"; fail=1
+    fi
+  done < <(awk '/^```json/{f=1; next} /^```/{if (f) {printf "%c", 0}; f=0; next} f' "$root/README.md")
+  echo "  OK: README.md: $n json block(s) parse"
+fi
 
 exit $fail

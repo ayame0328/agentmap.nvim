@@ -17,10 +17,11 @@ local brief = require("agentmap.brief")
 
 local M = {}
 
-M.SV = 12 -- 状態の形の版（控え state.json の作り直しの判断に使う）。8 で HUMAN CHECK・任せた理由・報告、9 で手順表と修正指示、10 で一時停止、
+M.SV = 13 -- 状態の形の版（控え state.json の作り直しの判断に使う）。8 で HUMAN CHECK・任せた理由・報告、9 で手順表と修正指示、10 で一時停止、
            -- 11 で親経由の修正指示（expect / relay_line / relayed_at …、DESIGN-v0.1.2-steer2 §6.4）、
            -- 12 で報告を SubagentHandback で返す子（permission_mode / a.handback / skipped_at / rerouted_to …、
-           -- DESIGN-v0.1.2-handback §4.4）が増えた
+           -- DESIGN-v0.1.2-handback §4.4）、13 で制御（s.controls / control_counts / a.ctl_scanned …、
+           -- DESIGN-v0.2-controls §4.6）が増えた
 
 M.STATUSES = { "PENDING", "RUNNING", "REVIEW", "DONE", "REWORK", "FAILED" }
 -- HUMAN CHECK（AskUserQuestion）の状態。Agent の状態とは別の箱で持つ（Agent の STATUSES は変えない）
@@ -1265,6 +1266,176 @@ function H.gate_set(s, ev)
   s.gate = ev.on == true
 end
 
+-- ---------- 制御（controls。DESIGN-v0.2-controls §4.6）----------
+--   s.controls       = { [id] = c }   明細。id は "w:…"（包み）/ "p:…"（権限）/ "h:…"（transcript で見た hook）
+--   s.control_order  = { id, … }      届いた順
+--   s.control_tool   = { [tool_use_id] = { id, … } }
+--   s.control_counts = { ["<agent>\0<name>\0<pid>"] = { agent_id, name, prompt_id, p, b, a, e, t, u, n, lines, ms_sum, ms_max,
+--                        ms_pass } }  ms_pass は通過（p）の回だけの時間の合計
+--                      包み越しの hook の数（.cnt から events.lua が作る。events.jsonl には書かない）
+--   s.control_gone   = { ["<agent>\0<class>\0<pid>"] = n }  明細を捨てた分の数
+--   s.ctl_seen       = { [id] = true }  transcript から拾って記録した id（読み直しても二重に書かないため）
+
+-- 判定 → 印の組（§2）。表に無い判定は unknown。仕組みが自動で下した判定（検査の hook・権限）だけの表
+--   agentmap 自身の制御（関門・一時停止・修正指示。判定 held / pass / fix / not_held）は、どの判定でも
+--   組 "own"（本人の操作）になり、✓ ✗ ? … には数えない（2026-11-28 本人の決定：縁は自動の判定だけ）
+M.CONTROL_CLASS = {
+  pass = "pass",
+  block = "block", deny = "block",
+  ask = "unknown", error = "unknown", aborted = "unknown", unknown = "unknown", cancelled = "unknown",
+}
+M.OWN_CLASS = "own"
+-- 明細を run ごとに何件まで持つか（config の controls.keep。events.lua が読み込みの前に合わせる）
+M.controls_keep = 500
+local CTL_LIVE_MAX = 15 * 60 -- 秒。始まったまま終わりの記録が無い hook を「実行中」とみなす長さ
+local CTL_FIELDS = { "kind", "wrapped", "name", "agent_id", "hook_event", "tool_name", "tool_use_id", "target", "cmd",
+  "verdict", "via", "by", "sub", "reason", "note", "exit", "signal", "ms", "timeout_ms", "changed_input" }
+local CNT_FIELDS = { "p", "b", "a", "e", "t", "u", "n", "lines", "ms_sum", "ms_max", "ms_pass" }
+
+local function ctl_bump(s) s.ctl_rev = (s.ctl_rev or 0) + 1 end
+
+--- 明細の印の組（live は始まって終わっていない hook。時間切れ・箱の終わりの判断は control_live）
+local function ctl_class(c)
+  if c.kind == "agentmap" then return M.OWN_CLASS end
+  if c.verdict == nil then return c.live and "live" or "unknown" end
+  return M.CONTROL_CLASS[c.verdict] or "unknown"
+end
+
+--- 同じ tool_use_id に包み越しの「止めた」があれば、transcript で見た hook の拒否（h:<tool_use_id>）は二重なので隠す
+local function ctl_shadow(s, tuid)
+  if not tuid or not s.control_tool or not s.control_tool[tuid] then return end
+  local wrapped_block = false
+  for _, id in ipairs(s.control_tool[tuid]) do
+    local c = s.controls[id]
+    if c and c.wrapped == true and c.verdict == "block" then wrapped_block = true end
+  end
+  local h = s.controls["h:" .. tuid]
+  if h and h.wrapped == false then h.shadowed = wrapped_block or nil end
+end
+
+--- 古い明細を捨てる（pass から、無ければ一番古いもの）。数は control_gone に残す
+local function ctl_trim(s)
+  local keep = math.max(1, tonumber(M.controls_keep) or 500)
+  local order = s.control_order
+  while #order > keep do
+    local pick
+    for i, id in ipairs(order) do
+      local c = s.controls[id]
+      if c and c.verdict == "pass" then pick = i break end
+    end
+    pick = pick or 1
+    local id = table.remove(order, pick)
+    local c = s.controls[id]
+    s.controls[id] = nil
+    s.controls_dropped = (s.controls_dropped or 0) + 1
+    if c then
+      -- 包み越しの hook の数は .cnt（control_counts）が正本なので、ここでは足さない
+      if not c.wrapped and not c.shadowed then
+        local key = (c.agent_id or "ROOT") .. "\0" .. ctl_class(c) .. "\0" .. (c.prompt_id or "")
+        s.control_gone = s.control_gone or {}
+        s.control_gone[key] = (s.control_gone[key] or 0) + 1
+      end
+      local list = c.tool_use_id and s.control_tool and s.control_tool[c.tool_use_id]
+      if list then
+        remove_value(list, id)
+        if #list == 0 then s.control_tool[c.tool_use_id] = nil end
+      end
+    end
+  end
+end
+
+--- 明細を探す。無ければ作る。あれば空いている項目だけ埋める
+local function ctl_put(s, ev)
+  local id = ev.control_id
+  if type(id) ~= "string" or id == "" then return nil end
+  s.controls = s.controls or {}
+  s.control_order = s.control_order or {}
+  s.control_tool = s.control_tool or {}
+  local c = s.controls[id]
+  if not c then
+    c = { id = id, sources = {} }
+    s.controls[id] = c
+    s.control_order[#s.control_order + 1] = id
+  end
+  for _, k in ipairs(CTL_FIELDS) do fill(c, k, ev[k]) end
+  if c.prompt_id == nil and ev.prompt_id then c.prompt_id = resolve_pid(s, ev.prompt_id) end
+  if type(ev.source) == "string" then c.sources[ev.source] = true end
+  -- ts は早い方
+  if ev.ts then
+    local a, b = secs(c.ts), secs(ev.ts)
+    if not c.ts or (b and a and b < a) then c.ts = ev.ts end
+  end
+  if c.tool_use_id then
+    local list = s.control_tool[c.tool_use_id] or {}
+    s.control_tool[c.tool_use_id] = list
+    if not contains(list, id) then list[#list + 1] = id end
+    ctl_shadow(s, c.tool_use_id)
+  end
+  ctl_bump(s)
+  return c
+end
+
+function H.control_started(s, ev)
+  local c = ctl_put(s, ev)
+  if not c then return end
+  fill(c, "started_at", ev.ts)
+  if c.verdict == nil then c.live = true end
+  ctl_trim(s)
+end
+
+function H.control_recorded(s, ev)
+  local c = ctl_put(s, ev)
+  if not c then return end
+  c.live = nil
+  ctl_trim(s)
+end
+
+function H.control_seen(s, ev)
+  local c = ctl_put(s, ev)
+  if not c then return end
+  c.live = nil
+  s.ctl_seen = s.ctl_seen or {}
+  if not s.ctl_seen[ev.control_id] then
+    s.ctl_seen[ev.control_id] = true
+    s.ctl_seen_n = (s.ctl_seen_n or 0) + 1
+  end
+  ctl_trim(s)
+end
+
+--- 包み越しの hook の数（.cnt の集計）。同じ鍵の値を置き換える（足し算にしない。何回当てても同じ）
+---   ev.items = { { agent_id, name, prompt_id, p, b, a, e, t, u, n, lines, ms_sum, ms_max }, … }
+function H.control_counts(s, ev)
+  if type(ev.items) ~= "table" then return end
+  s.control_counts = s.control_counts or {}
+  local changed = false
+  for _, it in ipairs(ev.items) do
+    if type(it) == "table" and type(it.name) == "string" then
+      local pid = it.prompt_id and resolve_pid(s, it.prompt_id) or nil
+      local e = { agent_id = it.agent_id or "ROOT", name = it.name, prompt_id = pid }
+      for _, k in ipairs(CNT_FIELDS) do e[k] = tonumber(it[k]) or 0 end
+      local key = e.agent_id .. "\0" .. e.name .. "\0" .. (pid or "")
+      if not vim.deep_equal(s.control_counts[key], e) then
+        s.control_counts[key] = e
+        changed = true
+      end
+    end
+  end
+  if changed then ctl_bump(s) end
+end
+
+function H.controls_scanned(s, ev)
+  local a = ev.agent_id and s.agents[ev.agent_id]
+  if not a then return end
+  if a.ctl_scanned ~= true then ctl_bump(s) end
+  a.ctl_scanned = true
+  if ev.missing == true then a.ctl_missing = true end
+end
+
+function H.controls_truncated(s, ev)
+  s.controls_truncated = true
+  ctl_bump(s)
+end
+
 -- ---------- HUMAN CHECK（AskUserQuestion）----------
 
 function H.check_asked(s, ev)
@@ -1527,6 +1698,11 @@ end
 function M.apply(s, ev)
   if type(ev) ~= "table" then return s end
   local h = H[ev.event]
+  -- 包み越しの hook の数（.cnt の集計）は記録ではないので、run の始まりや時刻には効かせない
+  if h and ev.event == "control_counts" then
+    pcall(h, s, ev)
+    return s
+  end
   if h then
     local r = s.agents.ROOT
     if r.status == "PENDING" and ev.event ~= "run_ended" then
@@ -1705,6 +1881,33 @@ function M.flow_view(s, flow_id)
       v.pause_order[#v.pause_order + 1] = pid
     end
   end
+  -- 制御：この流れのもの（prompt_id がこの流れか、無いもの）。子の箱は 1 つの流れにしか属さないので全部。
+  --   明細の表は写しを作らず参照（DESIGN-v0.2-controls §4.6）。流れの外の子の分は写さない
+  local function ctl_in(agent_id, pid)
+    agent_id = agent_id or "ROOT"
+    if agent_id ~= "ROOT" then return is_member[agent_id] == true end
+    return pid == nil or pid == "" or resolve_pid(s, pid) == flow_id
+  end
+  v.controls, v.control_order, v.control_tool, v.control_counts, v.control_gone = {}, {}, {}, {}, {}
+  for _, id in ipairs(s.control_order or {}) do
+    local c = s.controls and s.controls[id]
+    if c and ctl_in(c.agent_id, c.prompt_id) then
+      v.controls[id] = c
+      v.control_order[#v.control_order + 1] = id
+      if c.tool_use_id then
+        local list = v.control_tool[c.tool_use_id] or {}
+        v.control_tool[c.tool_use_id] = list
+        list[#list + 1] = id
+      end
+    end
+  end
+  for key, e in pairs(s.control_counts or {}) do
+    if type(e) == "table" and ctl_in(e.agent_id, e.prompt_id) then v.control_counts[key] = e end
+  end
+  for key, n in pairs(s.control_gone or {}) do
+    local aid, _, pid = key:match("^(.-)%z(.-)%z(.*)$")
+    if aid and ctl_in(aid, pid) then v.control_gone[key] = n end
+  end
   local r = copy(s.agents.ROOT)
   r.checks = flow_checks("ROOT")
   local rs = flow_steers("ROOT")
@@ -1757,6 +1960,9 @@ function M.flow_view(s, flow_id)
     id = f.id, n = f.n, total = #s.flows, prompt_head = f.prompt_head,
     started_at = f.started_at, ended_at = f.ended_at, agents = n,
   }
+  -- 写しの元（run 全体）。transcript を読む残りの数は run 全体で数える（ui.scan_controls が run 全体を読むため。
+  -- 写しの ROOT は流れの状態で DONE になり、run の ROOT が RUNNING の間は読まれないので、写しで数えると減らない）
+  v.run_whole = s.run_whole or s
   recount(v)
   return v
 end
@@ -2132,6 +2338,398 @@ end
 --- HUMAN CHECK を id から引く。無ければ nil
 function M.check_of(s, cid)
   return s and s.checks and s.checks[cid] or nil
+end
+
+-- ---------- 制御の問い合わせ（DESIGN-v0.2-controls §4.6。W2・W3 が使う契約）----------
+
+local function head_chars(str, n)
+  if type(str) ~= "string" then return nil end
+  str = str:gsub("[\r\n]+", " ")
+  return brief.clip(str, n)
+end
+
+--- 修正指示がどう届いたか（記録から分かる分だけ）: "end"（終わり際。Stop / SubagentStop の block）/
+--- "tool"（道具の直前。PreToolUse の deny / context）/ "relay"（親経由）/ "terminal"（端末に打った）/ nil（分からない）
+function M.steer_delivery(st)
+  if type(st) ~= "table" then return nil end
+  if st.via == "relay" then return "relay" end
+  if st.mode == "block" then return "end" end
+  if st.mode == "deny" or st.mode == "context" then return "tool" end
+  if st.via == "terminal" or st.delivered_via == "terminal" or st.delivered_via == "UserPromptSubmit" then return "terminal" end
+  return nil
+end
+
+--- agentmap 自身の制御（関門・一時停止・修正指示。§3.4）を s.pauses / s.steers から作る。記録は足さない
+---   箱 id を渡せばその箱の分だけ、nil なら全部の箱の分。組はどれも "own"（本人の操作。✓ ✗ ? には数えない）
+---   修正指示の分（name = "steer"、関門の「直す」）には steer_id と delivery（M.steer_delivery）を付ける
+local function agentmap_controls(s, id)
+  local out = {}
+  local used = {}
+  for _, pid in ipairs(s.pause_order or {}) do
+    local p = s.pauses and s.pauses[pid]
+    if p and p.steer_id then used[p.steer_id] = true end
+  end
+  for _, pid in ipairs(s.pause_order or {}) do
+    local p = s.pauses and s.pauses[pid]
+    local owner = p and (p.owner_id or p.agent_id)
+    if p and owner and (id == nil or owner == id) then
+      local c = { id = "a:pause:" .. pid, kind = "agentmap", name = p.kind or "pause", agent_id = owner,
+        prompt_id = p.prompt_id, tool_use_id = p.tool_use_id, sources = { state = true } }
+      if p.status == "PAUSED" then
+        c.verdict, c.ts = "held", p.hit_at
+      elseif p.status == "RESUMED" and p.hit_at and not p.steer_id then
+        c.verdict, c.ts, c.reason, c.ms = "pass", p.hit_at, p.release_reason, tonumber(p.waited_ms)
+      elseif p.status == "RESUMED" and p.hit_at and p.steer_id then
+        local st = s.steers and s.steers[p.steer_id]
+        c.verdict, c.ts, c.ms = "fix", p.hit_at, tonumber(p.waited_ms)
+        c.reason = head_chars(st and st.text, 120)
+        c.steer_id, c.delivery = p.steer_id, M.steer_delivery(st)
+      else
+        c = nil -- REQUESTED / EXPIRED（止まらなかった）は出さない
+      end
+      if c then out[#out + 1] = c end
+    end
+  end
+  for _, sid in ipairs(s.steer_order or {}) do
+    local st = s.steers and s.steers[sid]
+    local owner = st and (st.owner_id or st.agent_id)
+    if st and owner and (id == nil or owner == id) and st.status == "DELIVERED" and not used[sid] and st.kind ~= "notice" then
+      local c = { id = "a:steer:" .. sid, kind = "agentmap", name = "steer", agent_id = owner, prompt_id = st.prompt_id,
+        ts = st.delivered_at, tool_use_id = st.tool_use_id, sources = { state = true },
+        steer_id = sid, delivery = M.steer_delivery(st) }
+      if st.held == false then
+        c.verdict, c.reason = "not_held", st.held_reason
+      else
+        c.verdict, c.reason = "fix", head_chars(st.text, 120)
+      end
+      out[#out + 1] = c
+    end
+  end
+  return out
+end
+
+--- Whether a hook that started (and has no end record) is still running: started less than 15 minutes ago
+--- and its box has not ended.
+---@param now? number epoch seconds (default os.time())
+---@return boolean
+function M.control_live(s, c, now)
+  if type(c) ~= "table" or not c.live or c.verdict ~= nil then return false end
+  now = now or os.time()
+  local t = secs(c.started_at or c.ts)
+  if t and now - t > CTL_LIVE_MAX then return false end
+  local a = s and s.agents and s.agents[c.agent_id or "ROOT"]
+  if a and CLOSED[a.status] then return false end
+  return true
+end
+
+--- Class of one control item: "pass" | "block" | "unknown" | "live" for what a check hook or a permission
+--- decided (a stale live hook counts as unknown), "own" for AgentMap's own gate / pause / instruction.
+function M.control_class(s, c, now)
+  local k = ctl_class(c)
+  if k == "live" and not M.control_live(s, c, now) then return "unknown" end
+  return k
+end
+
+-- pass〜total は仕組みが自動で下した判定だけ。own は本人の操作（関門・一時停止・修正指示）の件数、
+-- own_rows はその name（gate / pause / steer）ごとの件数
+local function zero() return { pass = 0, block = 0, unknown = 0, live = 0, total = 0, rows = {}, own = 0, own_rows = {} } end
+local OWN_ORDER = { gate = 1, pause = 2, steer = 3 }
+
+-- 集計の控え（state ごと。弱参照なので state を捨てれば消える。state には入れない）
+local ctl_cache = setmetatable({}, { __mode = "k" })
+
+--- 全部の箱ぶんの集計を作る（§4.6 の数え方）
+---   包み越しの hook は control_counts から、それ以外（権限・包んでいない hook）は明細と control_gone から。
+---   agentmap 自身の制御（本人の操作）は own / own_rows にだけ数える（s.pauses / s.steers から作る分なので、
+---   控え state.json の形は変わらない。SV は 13 のまま）
+local function ctl_build(s, now)
+  local boxes = {}
+  local rowmaps = {}
+  local function box(id)
+    id = id or "ROOT"
+    if not boxes[id] then
+      boxes[id] = zero()
+      rowmaps[id] = {}
+    end
+    return boxes[id], rowmaps[id]
+  end
+  local function row(id, key, init)
+    local _, rm = box(id)
+    local r = rm[key]
+    if not r then
+      r = { key = key, kind = init.kind, wrapped = init.wrapped, name = init.name, by = init.by, hook_event = init.hook_event,
+        pass = 0, block = 0, unknown = 0, live = 0, _ms_sum = 0, _ms_n = 0, _msp_sum = 0, _msp_n = 0 }
+      rm[key] = r
+    end
+    return r
+  end
+  local function row_key(c)
+    if c.kind == "permission" then return "permission:" .. tostring(c.by or "other"), { kind = "permission", by = c.by or "other" } end
+    if c.wrapped then return "hook:" .. tostring(c.name), { kind = "hook", wrapped = true, name = c.name } end
+    -- command の記録が無い hook は合図の名前で分ける（名前を "?" にすると判定なしの印と紛れる）
+    local nm = c.name or c.cmd
+    if nm then return "hook~:" .. nm, { kind = "hook", wrapped = false, name = nm } end
+    return "hook~:\0" .. tostring(c.hook_event or ""), { kind = "hook", wrapped = false, hook_event = c.hook_event }
+  end
+  local function last(r, c, k)
+    if k == "pass" then return end
+    local t = secs(c.ts)
+    if not r._last_t or (t and t >= r._last_t) then
+      r._last_t, r.last_reason, r.last_ts, r.last_class = t or r._last_t, c.reason, c.ts, k
+    end
+  end
+  -- 包み越しの hook の数
+  for _, e in pairs(s.control_counts or {}) do
+    if type(e) == "table" then
+      local b = box(e.agent_id)
+      local r = row(e.agent_id, "hook:" .. tostring(e.name), { kind = "hook", wrapped = true, name = e.name })
+      local p, bl, u = e.p or 0, e.b or 0, (e.a or 0) + (e.e or 0) + (e.t or 0) + (e.u or 0)
+      r.pass, r.block, r.unknown = r.pass + p, r.block + bl, r.unknown + u
+      b.pass, b.block, b.unknown = b.pass + p, b.block + bl, b.unknown + u
+      r._ms_sum, r._ms_n = r._ms_sum + (e.ms_sum or 0), r._ms_n + (e.n or 0)
+      r._msp_sum, r._msp_n = r._msp_sum + (e.ms_pass or 0), r._msp_n + p
+      r.ms_max = math.max(r.ms_max or 0, e.ms_max or 0)
+    end
+  end
+  -- 明細
+  local items = {}
+  for _, id in ipairs(s.control_order or {}) do
+    local c = s.controls and s.controls[id]
+    if c and not c.shadowed then items[#items + 1] = c end
+  end
+  -- 本人の操作（関門・一時停止・修正指示）は別の組。✓ ✗ ? … にも rows にも入れない
+  local own_maps = {}
+  for _, c in ipairs(agentmap_controls(s, nil)) do
+    local b = box(c.agent_id)
+    local aid = c.agent_id or "ROOT"
+    own_maps[aid] = own_maps[aid] or {}
+    local nm = tostring(c.name or "?")
+    local r = own_maps[aid][nm]
+    if not r then
+      r = { key = "agentmap:" .. nm, kind = "agentmap", name = nm, n = 0 }
+      own_maps[aid][nm] = r
+      b.own_rows[#b.own_rows + 1] = r
+    end
+    r.n = r.n + 1
+    b.own = b.own + 1
+  end
+  for _, c in ipairs(items) do
+    local k = M.control_class(s, c, now)
+    local key, init = row_key(c)
+    local b = box(c.agent_id)
+    local r = row(c.agent_id, key, init)
+    if c.wrapped then
+      -- 包み越しの hook は数を .cnt から取る。明細から足すのは「実行中」だけ（.cnt は終わってから書かれる）
+      if k == "live" then
+        r.live, b.live = r.live + 1, b.live + 1
+      elseif c.verdict == nil then
+        -- 始まったまま 15 分を過ぎた・箱が終わった：終わりの記録（.cnt）が無いので判定なしに数える
+        r.unknown, b.unknown = r.unknown + 1, b.unknown + 1
+      end
+      last(r, c, k)
+    else
+      r[k], b[k] = r[k] + 1, b[k] + 1
+      if c.ms then
+        r._ms_sum, r._ms_n = r._ms_sum + c.ms, r._ms_n + 1
+        if k == "pass" then r._msp_sum, r._msp_n = r._msp_sum + c.ms, r._msp_n + 1 end
+        r.ms_max = math.max(r.ms_max or 0, c.ms)
+      end
+      last(r, c, k)
+    end
+  end
+  -- 明細を捨てた分の数
+  for key, n in pairs(s.control_gone or {}) do
+    local aid, cls = key:match("^(.-)%z(.-)%z")
+    if aid and type(n) == "number" then
+      local b = box(aid)
+      if cls == "live" then cls = "unknown" end
+      if b[cls] then b[cls] = b[cls] + n end
+    end
+  end
+  -- 仕上げ：行を並べ、合計を出す
+  local totals = zero()
+  totals.boxes = {}
+  totals.own_boxes = {}
+  local allrows = {}
+  local all_own = {}
+  local function sort_own(list)
+    table.sort(list, function(x, y)
+      local ox, oy = OWN_ORDER[x.name] or 9, OWN_ORDER[y.name] or 9
+      if ox ~= oy then return ox < oy end
+      return x.name < y.name
+    end)
+  end
+  local ids = {}
+  for id in pairs(boxes) do ids[#ids + 1] = id end
+  local function idx_of(id)
+    local a = s.agents and s.agents[id]
+    return (id == "ROOT" and 0) or (a and a.index) or 1e9
+  end
+  table.sort(ids, function(x, y)
+    local ix, iy = idx_of(x), idx_of(y)
+    if ix ~= iy then return ix < iy end
+    return x < y
+  end)
+  local function sort_rows(list)
+    table.sort(list, function(x, y)
+      if x.block ~= y.block then return x.block > y.block end
+      local tx, ty = x.pass + x.block + x.unknown + x.live, y.pass + y.block + y.unknown + y.live
+      if tx ~= ty then return tx > ty end
+      return x.key < y.key
+    end)
+  end
+  local function finish(r)
+    r.ms_avg = r._ms_n > 0 and math.floor(r._ms_sum / r._ms_n + 0.5) or nil
+    -- 通過の回だけの平均（時間切れの回を入れない。詳細の「passes」の行が使う）
+    r.ms_pass_avg = r._msp_n > 0 and math.floor(r._msp_sum / r._msp_n + 0.5) or nil
+    r._ms_sum, r._ms_n, r._msp_sum, r._msp_n, r._last_t, r.last_class = nil, nil, nil, nil, nil, nil
+  end
+  for _, id in ipairs(ids) do
+    local b, rm = boxes[id], rowmaps[id]
+    b.total = b.pass + b.block + b.unknown + b.live
+    for _, r in pairs(rm) do
+      -- run 全体の行（同じ鍵を足し合わせる）
+      local ar = allrows[r.key]
+      if not ar then
+        ar = { key = r.key, kind = r.kind, wrapped = r.wrapped, name = r.name, by = r.by, hook_event = r.hook_event,
+          pass = 0, block = 0, unknown = 0, live = 0, _ms_sum = 0, _ms_n = 0, _msp_sum = 0, _msp_n = 0 }
+        allrows[r.key] = ar
+      end
+      ar.pass, ar.block, ar.unknown, ar.live = ar.pass + r.pass, ar.block + r.block, ar.unknown + r.unknown, ar.live + r.live
+      ar._ms_sum, ar._ms_n = ar._ms_sum + r._ms_sum, ar._ms_n + r._ms_n
+      ar._msp_sum, ar._msp_n = ar._msp_sum + r._msp_sum, ar._msp_n + r._msp_n
+      if r.ms_max then ar.ms_max = math.max(ar.ms_max or 0, r.ms_max) end
+      local rt = r._last_t
+      if r.last_ts and (not ar._last_t or (rt and rt >= ar._last_t)) then
+        ar._last_t, ar.last_reason, ar.last_ts = rt or ar._last_t, r.last_reason, r.last_ts
+      end
+      b.rows[#b.rows + 1] = r
+    end
+    for _, r in ipairs(b.rows) do finish(r) end
+    sort_rows(b.rows)
+    for _, k in ipairs({ "pass", "block", "unknown", "live" }) do totals[k] = totals[k] + b[k] end
+    if b.total > 0 then
+      totals.boxes[#totals.boxes + 1] = { id = id, pass = b.pass, block = b.block, unknown = b.unknown, live = b.live }
+    end
+    sort_own(b.own_rows)
+    for _, r in ipairs(b.own_rows) do
+      local ar = all_own[r.name]
+      if not ar then
+        ar = { key = r.key, kind = "agentmap", name = r.name, n = 0 }
+        all_own[r.name] = ar
+        totals.own_rows[#totals.own_rows + 1] = ar
+      end
+      ar.n = ar.n + r.n
+    end
+    totals.own = totals.own + b.own
+    if b.own > 0 then totals.own_boxes[#totals.own_boxes + 1] = { id = id, own = b.own } end
+  end
+  sort_own(totals.own_rows)
+  for _, r in pairs(allrows) do
+    finish(r)
+    totals.rows[#totals.rows + 1] = r
+  end
+  sort_rows(totals.rows)
+  totals.total = totals.pass + totals.block + totals.unknown + totals.live
+  return { boxes = boxes, totals = totals }
+end
+
+--- 集計の控えを引く。(last_seq, ctl_rev, 明細の数, 一時停止・修正指示の数, updated_at, 分) が変わったときだけ作り直す
+local function ctl_agg(s, now)
+  now = now or os.time()
+  local sig = table.concat({
+    tostring(s.last_seq), tostring(s.ctl_rev), tostring(#(s.control_order or {})),
+    tostring(#(s.pause_order or {})), tostring(#(s.steer_order or {})), tostring(s.updated_at),
+    tostring(math.floor(now / 60)),
+  }, "|")
+  local hit = ctl_cache[s]
+  if hit and hit.sig == sig then return hit.agg end
+  local agg = ctl_build(s, now)
+  ctl_cache[s] = { sig = sig, agg = agg }
+  return agg
+end
+
+--- Control items of one box (s.controls plus agentmap's own gates / pauses / instructions), newest first.
+--- filter "own" keeps only agentmap's own (class "own"); "pass" / "block" / "unknown" never include them.
+---@param opts? { filter?: "all"|"pass"|"block"|"unknown"|"own", now?: number }
+---@return table[] items (shadowed items are left out)
+function M.controls_of(s, id, opts)
+  opts = opts or {}
+  local out = {}
+  if type(s) ~= "table" then return out end
+  id = id or "ROOT"
+  local filter = opts.filter or "all"
+  local pos = {}
+  local function add(c, i)
+    if filter ~= "all" and M.control_class(s, c, opts.now) ~= filter then return end
+    out[#out + 1] = c
+    pos[c] = i
+  end
+  for i, cid in ipairs(s.control_order or {}) do
+    local c = s.controls and s.controls[cid]
+    if c and not c.shadowed and (c.agent_id or "ROOT") == id then add(c, i) end
+  end
+  local base = #(s.control_order or {})
+  for i, c in ipairs(agentmap_controls(s, id)) do add(c, base + i) end
+  table.sort(out, function(x, y)
+    local tx, ty = secs(x.ts), secs(y.ts)
+    if tx and ty and tx ~= ty then return tx > ty end
+    if (tx == nil) ~= (ty == nil) then return tx ~= nil end
+    return pos[x] > pos[y]
+  end)
+  return out
+end
+
+--- Counts for one box: { pass, block, unknown, live, total, rows = { {key, kind, wrapped, name, by, pass, block,
+--- unknown, live, ms_avg, ms_pass_avg, ms_max, last_reason, last_ts}, … }, own, own_rows = { {key, kind, name, n}, … } }
+--- (rows: most blocks first). pass … total and rows hold only what a check hook or a permission decided;
+--- AgentMap's own gates / pauses / instructions (the user's actions) are only in own / own_rows.
+function M.control_summary(s, id, now)
+  if type(s) ~= "table" then return zero() end
+  local b = ctl_agg(s, now).boxes[id or "ROOT"]
+  return b or zero()
+end
+
+--- Counts for the whole state passed in (a flow view counts only its flow): same shape as control_summary
+--- plus boxes = { { id, pass, block, unknown, live }, … } (boxes with at least one automatic verdict) and
+--- own_boxes = { { id, own }, … } (boxes with at least one gate / pause / instruction of the user's).
+function M.control_totals(s, now)
+  if type(s) ~= "table" then
+    local z = zero()
+    z.boxes, z.own_boxes = {}, {}
+    return z
+  end
+  return ctl_agg(s, now).totals
+end
+
+--- One control item by id ("w:…" / "p:…" / "h:…", or "a:pause:<id>" / "a:steer:<id>" for agentmap's own).
+function M.control_by_id(s, cid)
+  if type(s) ~= "table" or type(cid) ~= "string" then return nil end
+  if s.controls and s.controls[cid] then return s.controls[cid] end
+  if cid:sub(1, 2) == "a:" then
+    for _, c in ipairs(agentmap_controls(s, nil)) do
+      if c.id == cid then return c end
+    end
+  end
+  return nil
+end
+
+--- 終わっていて transcript をまだ読み切っていない箱か（events.scan_controls と同じ判断）
+function M.ctl_needs_scan(a)
+  return type(a) == "table" and a.kind ~= "workflow" and not a.placeholder and CLOSED[a.status] == true
+    and a.ctl_scanned ~= true
+end
+
+--- Number of ended boxes whose transcript has not been read for controls yet (in the whole run, also when
+--- given a flow_view copy).
+---@return integer
+function M.controls_unscanned(s)
+  if type(s) == "table" and type(s.run_whole) == "table" then s = s.run_whole end -- 流れの写しなら run 全体
+  local n = 0
+  for _, id in ipairs(type(s) == "table" and s.order or {}) do
+    if M.ctl_needs_scan(s.agents[id]) then n = n + 1 end
+  end
+  return n
 end
 
 --- Status label such as "[DONE]".

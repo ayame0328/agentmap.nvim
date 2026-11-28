@@ -10,7 +10,9 @@
 --    open_run(sid)      … session_id から run を開く（無ければ transcript から取り込む）
 --    import_transcript  … hooks が無い session を transcript から取り込む
 --    list_runs()        … run の一覧（hooks あり・取り込み済み・履歴のみ）
---    poll_steps(run)    … 動いている Agent の transcript から手順表（## Steps）を読み足す（DESIGN-v0.2 §2.1）
+--    poll_steps(run)    … 動いている Agent の transcript から手順表（## Steps）を読み足す（DESIGN-v0.2 §2.1）。
+--                         同じ走査で制御（権限の拒否など）を拾い、<run>/controls/*.cnt の数も読む（DESIGN-v0.2-controls §3.3・§4.2）
+--    scan_controls(run) … 終わった箱の transcript から制御を読む（1 回に 1 箱。残りの箱の数を返す）
 --    request_steer / mark_steer_sent / cancel_steer / sweep_steers
 --                       … 修正指示（steer）の未配達ファイルと記録（DESIGN-v0.2-steer §5.3）
 --    request_pause / resume_pause / sweep_pauses / set_gate / gate_on / sync_gate / release_all
@@ -70,11 +72,163 @@ local function parse_dir(dir)
   return slug, sid
 end
 
+-- ---------- 制御（controls。DESIGN-v0.2-controls）----------
+
+--- controls の設定（config の値が無い・false でも既定値で返す。W2 の config が無い間も動くように）
+local function ctl_cfg()
+  local ok, c = pcall(function() return config.get().controls end)
+  c = ok and c or nil
+  if c == false then return { enabled = false, transcript = false, keep = 500 } end
+  if type(c) ~= "table" then c = {} end
+  local enabled = c.enabled ~= false
+  return { enabled = enabled, transcript = enabled and c.transcript ~= false, keep = tonumber(c.keep) or 500 }
+end
+M._ctl_cfg = ctl_cfg
+
+local function sync_keep() state_mod.controls_keep = ctl_cfg().keep end
+
+local CNT_REC = 8 -- .cnt の 1 回分のバイト数（§4.2）
+local CNT_KIND = { p = "p", b = "b", a = "a", e = "e", t = "t", u = "u" }
+local SEEN_MAX = 500 -- run ごとに transcript から記録する制御の上限（§5）
+
+--- <run>/controls/*.cnt の増えた分を読み、変わった組を control_counts として state に当てる（events.jsonl には書かない）
+---   run._cnt = { [ファイル名] = { size = 読んだバイト数, e = 集計 } }。大きさが変わったファイルだけ読む
+---@return boolean changed
+local function read_cnt(run)
+  if not run or not run.dir or not run.state then return false end
+  run._cnt = run._cnt or {}
+  local dir = run.dir .. "/controls"
+  local h = uv.fs_scandir(dir)
+  if not h then return false end
+  local items = {}
+  while true do
+    local name, typ = uv.fs_scandir_next(h)
+    if not name then break end
+    local target, cname, pid = name:match("^(.-)~(.-)~(.-)%.cnt$")
+    if target and cname ~= "" and (typ == "file" or typ == nil) then
+      local p = dir .. "/" .. name
+      local st = uv.fs_stat(p)
+      local memo = run._cnt[name]
+      local size = st and (st.size - st.size % CNT_REC) or 0
+      if memo and size < memo.size then memo = nil end -- 作り直された
+      if size > 0 and (not memo or size ~= memo.size) then
+        memo = memo or { size = 0, e = { agent_id = target, name = cname, prompt_id = pid ~= "none" and pid or nil,
+          p = 0, b = 0, a = 0, e = 0, t = 0, u = 0, n = 0, lines = 0, ms_sum = 0, ms_max = 0, ms_pass = 0 } }
+        local f = io.open(p, "rb")
+        if f then
+          f:seek("set", memo.size)
+          local data = f:read(size - memo.size) or ""
+          f:close()
+          local e = memo.e
+          local got = #data - #data % CNT_REC
+          for i = 1, got, CNT_REC do
+            local ch = data:sub(i, i)
+            local k = CNT_KIND[ch:lower()]
+            local ms = tonumber(data:sub(i + 1, i + 6))
+            if k and ms and data:sub(i + 7, i + 7) == "\n" then
+              e[k] = e[k] + 1
+              e.n = e.n + 1
+              if ch ~= ch:lower() then e.lines = e.lines + 1 end
+              e.ms_sum = e.ms_sum + ms
+              if k == "p" then e.ms_pass = (e.ms_pass or 0) + ms end -- 通過の回だけの時間（平均を時間切れで歪めない）
+              if ms > e.ms_max then e.ms_max = ms end
+            end
+          end
+          memo.size = memo.size + got
+          run._cnt[name] = memo
+          items[#items + 1] = vim.deepcopy(e)
+        end
+      end
+    end
+  end
+  if #items == 0 then return false end
+  local rev = run.state.ctl_rev
+  state_mod.apply(run.state, { event = "control_counts", items = items })
+  return run.state.ctl_rev ~= rev
+end
+M._read_cnt = read_cnt
+
+--- transcript から拾った制御を control_seen として記録する（同じ id は 1 回だけ。run ごとに 500 件まで）
+---@return boolean changed
+---   1 件ごとに emit すると state.json を毎回書き直すので、追いついてから続けて書き、控えは最後に 1 回だけ書く
+local function emit_controls(run, agent_id, list)
+  if type(list) ~= "table" or #list == 0 or not run.dir then return false end
+  M.poll(run) -- 先に追いついておく（emit と同じ）
+  local s = run.state
+  local n = 0
+  local function put(ev)
+    ev.v = 1
+    ev.ts = ev.ts or util.iso_now()
+    ev.run_id = ev.run_id or run.sid
+    ev.src = "system"
+    store.append_event(run.dir, ev)
+    ev.seq = (s.last_seq or 0) + 1
+    state_mod.apply(s, ev)
+    n = n + 1
+  end
+  store.ensure(run.dir)
+  for _, c in ipairs(list) do
+    if s.controls_truncated then break end
+    local id = c.control_id
+    local have = s.controls and s.controls[id]
+    local seen = (s.ctl_seen and s.ctl_seen[id]) or (have and have.sources and have.sources.transcript)
+    if type(id) == "string" and not seen then
+      if (s.ctl_seen_n or 0) >= SEEN_MAX then
+        put({ event = "controls_truncated", n = s.ctl_seen_n or SEEN_MAX, ts = util.iso_now() })
+        break
+      end
+      local ev = {}
+      for k, v in pairs(c) do ev[k] = v end
+      ev.event, ev.agent_id, ev.source = "control_seen", agent_id, "transcript"
+      put(ev)
+    end
+  end
+  if n == 0 then return false end
+  run.off.events = store.size(run.dir, "events.jsonl")
+  save(run)
+  return true
+end
+
+--- Read controls from the transcript of one ended box that has not been read yet (one box per call, so
+--- opening an old run does not freeze). Records control_seen for each and controls_scanned for the box
+--- (missing = true when the transcript is gone).
+---@return integer number of ended boxes still left to read
+function M.scan_controls(run)
+  if not run or not run.state then return 0 end
+  if not ctl_cfg().transcript then return 0 end
+  local prov = provider_of(run)
+  if not prov.agent_steps then return 0 end
+  sync_keep()
+  local s = run.state
+  local todo = {}
+  for _, id in ipairs(s.order) do
+    if state_mod.ctl_needs_scan(s.agents[id]) then todo[#todo + 1] = id end
+  end
+  if #todo == 0 then return 0 end
+  local id = todo[1]
+  local a = s.agents[id]
+  local path = (id == "ROOT" and s.root_transcript) or a.transcript_path
+  if not (path and uv.fs_stat(path)) then
+    local ok, p = pcall(prov.agent_transcript_path, run, a)
+    path = ok and p or nil
+  end
+  local st = path and uv.fs_stat(path)
+  if st then
+    local ok, idx = pcall(prov.agent_steps, path, nil, { controls = true })
+    if ok and type(idx) == "table" then emit_controls(run, id, idx.controls) end
+    M.emit(run, { event = "controls_scanned", agent_id = id, size = st.size, src = "system" })
+  else
+    M.emit(run, { event = "controls_scanned", agent_id = id, missing = true, src = "system" })
+  end
+  return #todo - 1
+end
+
 --- Load a run folder.
 --- run のフォルダを読み込む
 function M.load(dir)
   local slug, sid = parse_dir(dir)
   local run = { dir = dir, sid = sid, slug = slug, provider = "claude", off = { hooks = 0, events = 0 } }
+  sync_keep()
   local hsize, esize = store.size(dir, "hooks.jsonl"), store.size(dir, "events.jsonl")
   run.source = hsize > 0 and "hooks" or (esize > 0 and "transcript" or "empty")
 
@@ -105,6 +259,8 @@ function M.load(dir)
     local pj = store.read_project(slug)
     if type(pj) == "table" and type(pj.cwd) == "string" and pj.cwd ~= "" then run.state.cwd = pj.cwd end
   end
+  -- 包み越しの hook の数（.cnt）は記録に無いので、毎回ファイルから読み直す（DESIGN-v0.2-controls §4.6）
+  if read_cnt(run) then save(run) end
   return run
 end
 
@@ -128,6 +284,7 @@ function M.poll(run)
     new[#new + 1] = ev
   end
   sort_events(new)
+  sync_keep()
   local seq = run.state.last_seq or 0
   for _, ev in ipairs(new) do
     seq = seq + 1
@@ -366,7 +523,10 @@ function M.poll_steps(run)
   local s = run.state
   run._steps = run._steps or {}
   local now = uv.now() / 1000
-  local changed = false
+  -- 包み越しの hook の数（.cnt の増えた分）。state に当てるだけで記録は書かない
+  sync_keep()
+  local changed = read_cnt(run)
+  local ctl_on = ctl_cfg().transcript
   for _, id in ipairs(vim.deepcopy(s.order)) do
     local a = s.agents[id]
     if a and a.kind ~= "workflow" and not a.placeholder then
@@ -388,9 +548,15 @@ function M.poll_steps(run)
           if memo.path ~= path then memo.path, memo.idx, memo.size = path, nil, nil end
           if st.size ~= memo.size then
             memo.size = st.size
-            local ok, idx = pcall(prov.agent_steps, path, memo.idx)
+            local ok, idx = pcall(prov.agent_steps, path, memo.idx, { controls = ctl_on })
             if ok and type(idx) == "table" then
               memo.idx = idx
+              -- transcript で見た制御（権限の拒否・包んでいない hook。DESIGN-v0.2-controls §3.3）
+              if ctl_on and type(idx.controls) == "table" and #idx.controls > 0 then
+                local list = idx.controls
+                idx.controls = {}
+                if emit_controls(run, id, list) then changed = true end
+              end
               -- 報告を SubagentHandback で返す子の印①（transcript の先頭の固定文）。1 回だけ記録する
               if idx.handback and id ~= "ROOT" and a.handback == nil and not memo.handback then
                 memo.handback = true
@@ -405,7 +571,17 @@ function M.poll_steps(run)
             end
           end
         end
-        if last then memo.final = true end
+        if last then
+          memo.final = true
+          -- 終わった箱はもう拒否の行が来ないので、道具の呼び出しの輪（8 行 × 最大 64 KB）を手放す
+          if memo.idx then memo.idx.tool_ring = {} end
+          -- 終わった箱の最後の 1 回を読み終えた：後から scan_controls で読み直さない印
+          a = s.agents[id]
+          if ctl_on and a and a.ctl_scanned ~= true and memo.path then
+            M.emit(run, { event = "controls_scanned", agent_id = id, size = memo.size, src = "system" })
+            changed = true
+          end
+        end
       end
     end
   end

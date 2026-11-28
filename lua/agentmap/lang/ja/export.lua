@@ -167,4 +167,17 @@ return {
   ["export.ov_permission_label"] = "権限モード",
   ["export.steer_join"] = "、",
   ["export.ov_handback"] = "子は報告を SubagentHandback で返す（権限モード auto）",
+  -- v0.2 controls (DESIGN-v0.2-controls §6.6)
+  ["export.h_controls"] = "制御",
+  ["export.ov_controls_label"] = "制御",
+  ["export.ctl_none"] = "制御の記録はありません。",
+  ["export.ctl_by_title"] = "制御ごと",
+  ["export.ctl_by_header"] = "| 制御 | 包み | ✓ | ✗ | ? | 平均 | 最大 |",
+  ["export.ctl_events_title"] = "跳ね返しと判定なし（全件。通過は数だけ）",
+  ["export.ctl_events_header"] = "| 時刻 | 箱 | 制御 | 見たもの | 判定 | 理由 |",
+  ["export.ctl_events_none"] = "ありません。",
+  ["export.ctl_yes"] = "あり",
+  ["export.ctl_no"] = "なし",
+  ["export.ctl_own_header"] = "| 時刻 | 箱 | したこと | 指示・注 |",
+  ["export.agent_controls"] = "> 制御: %{marks}",
 }

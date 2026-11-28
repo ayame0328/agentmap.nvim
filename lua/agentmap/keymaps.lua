@@ -28,7 +28,10 @@ M.MAP_KEYS = {
   { "s", "keymaps.help_steer" },
   { "x", "keymaps.help_pause" },
   { "X", "keymaps.help_gate" },
+  { "c", "keymaps.help_controls" },
+  { "C", "keymaps.help_controls_run" },
   { "v", "keymaps.help_mode" },
+  { "V", "keymaps.help_dir" },
   { "R", "keymaps.help_runs" },
   { "?", "keymaps.help_help" },
   { "q", "keymaps.help_close_map" },
@@ -39,6 +42,8 @@ M.AUX_KEYS = {
   { "q", "keymaps.help_aux_close" },
   { "Enter", "keymaps.help_aux_enter" },
   { "t / d / w / a / s / x", "keymaps.help_aux_tdwa" },
+  { "c", "keymaps.help_controls" },
+  { "f", "keymaps.help_aux_filter" },
   { "keymaps.key_check_view", "keymaps.help_aux_check" },
 }
 
@@ -148,18 +153,37 @@ function M.attach_map(buf)
     if id and id:sub(1, 5) == "gate:" then id = id:sub(6) end
     if id then ui().set_root(id) end -- HUMAN CHECK の箱は set_root が知らせて断る
   end, t("keymaps.desc_zoom"))
+  -- c：カーソルの箱の制御の一覧（門なら元の Agent、HUMAN CHECK なら箱が付いている Agent。DESIGN-v0.2-controls §6.4）
+  map(buf, "c", function()
+    local id = ui().current_id()
+    if not id then vim.notify(t("keymaps.no_agent_at_cursor")) return end
+    ui().controls(id)
+  end, t("keymaps.help_controls"))
+  -- C：run 全体の制御
+  map(buf, "C", function() ui().controls_run() end, t("keymaps.help_controls_run"))
   map(buf, "v", function() ui().toggle_mode() end, t("keymaps.desc_mode"))
+  -- V：箱の図の向き（横 ↔ 縦。DESIGN-v0.2-vertical §5.4）
+  map(buf, "V", function() ui().toggle_direction() end, t("keymaps.desc_dir"))
   map(buf, "R", function() ui().runs() end, t("keymaps.desc_runs"))
   map(buf, "?", function() ui().help() end, t("keymaps.desc_help"))
 end
 
---- Attach the side-view mappings to `buf`; kind = "detail" | "check" | "transcript" | "diff".
--- kind = "detail" | "check" | "transcript" | "diff"
---   t / d / w / a / s は Agent にしか意味が無いので、HUMAN CHECK の画面では箱が付いている Agent に向ける
+--- Attach the side-view mappings to `buf`.
+--- kind = "detail" | "check" | "transcript" | "diff" | "controls" (one box's list) | "controls_run" (whole run)
+---      | "control" (one control).
+--   t / d / w / a / s は Agent にしか意味が無いので、HUMAN CHECK の画面では箱が付いている Agent に向ける。
+--   run 全体の制御の画面（controls_run）は 1 つの Agent の画面ではないので、t / d / w / a / s / x は付けない
 function M.attach_aux(buf, kind)
   local function target() return ui().resolve_agent(ui().current_id()) end
   map(buf, "<BS>", function() ui().back() end, t("keymaps.desc_back"))
   map(buf, "q", function() ui().close_aux() end, t("keymaps.desc_close"))
+  map(buf, "?", function() ui().help() end, t("keymaps.desc_help"))
+  if kind == "controls_run" then
+    map(buf, "<CR>", function() ui().follow_link() end, t("keymaps.desc_follow"))
+    -- c：行の箱の一覧（Enter と同じ）
+    map(buf, "c", function() ui().follow_link() end, t("keymaps.help_controls"))
+    return
+  end
   map(buf, "t", function()
     -- 確認の画面では、質問した側（たいてい ROOT）の transcript。
     -- 質問を出す前後のやり取りは聞いた側の記録にしか無い（箱が付いている子の記録には質問が無い）
@@ -187,9 +211,17 @@ function M.attach_aux(buf, kind)
     local id = ui().current_id()
     if id then ui().pause_toggle(id) end
   end, t("keymaps.desc_pause"))
-  map(buf, "?", function() ui().help() end, t("keymaps.desc_help"))
-  if kind == "detail" or kind == "check" then
+  -- c：この画面の箱の制御の一覧（DESIGN-v0.2-controls §6.4）
+  map(buf, "c", function()
+    local id = ui().current_id()
+    if id then ui().controls(id) end
+  end, t("keymaps.help_controls"))
+  if kind == "detail" or kind == "check" or kind == "controls" or kind == "control" then
     map(buf, "<CR>", function() ui().follow_link() end, t("keymaps.desc_follow"))
+  end
+  if kind == "controls" then
+    -- f：絞り込みを回す（全部 → 跳ね返し → 判定なし）
+    map(buf, "f", function() ui().controls_filter() end, t("keymaps.help_aux_filter"))
   end
 end
 

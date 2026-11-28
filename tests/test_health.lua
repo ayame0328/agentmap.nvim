@@ -160,7 +160,7 @@ vim.env.AGENTMAP_DIR, vim.env.AGENTFLOW_DIR = store, nil
 require("agentmap.stats").reset()
 config.setup({})
 run_health()
-t.eq(require("agentmap.health").VERIFIED_CLAUDE_CODE, "2.1.294", "確かめた Claude Code の版（DESIGN-v0.1.2-handback §7.2）")
+t.eq(require("agentmap.health").VERIFIED_CLAUDE_CODE, "2.1.332", "確かめた Claude Code の版（DESIGN-v0.1.2-handback §7.2）")
 t.ok(find("warn", "^Progress history: only 0 finished agents; estimates use the default 10:00 until records accumulate$"), "10: 記録が無ければ warn")
 t.ok(find("info", "^Estimate check: not enough samples yet %(0 of 20%)$"), "11: 標本が足りなければ info")
 t.ok(find("warn", "^Animation: low%-color terminal") or find("ok", "^Animation: on %(frame 100 ms, termguicolors o[nf]+%)$"), "12: 光の行")
@@ -422,6 +422,140 @@ do
   require("agentmap.i18n").setup("en")
   package.loaded["agentmap.ui"] = saved_ui
   config.setup({})
+end
+
+-- 制御の設定（DESIGN-v0.2-controls §9）
+do
+  local cc = config.setup({}).controls
+  t.eq({ cc.enabled, cc.transcript, cc.notify, cc.keep, cc.marks }, { true, true, "bounce", 500,
+    { pass = "✓", block = "✗", unknown = "?", live = "…" } }, "controls の既定")
+  t.eq(config.get().detail.controls_max, 8, "detail.controls_max の既定")
+  t.eq(config.get().retention, { keep_runs = 20 }, "retention の既定（days = nil）")
+  t.eq(config.setup({ controls = false }).controls.enabled, false, "controls = false は { enabled = false }")
+  t.eq(config.setup({ controls = false }).controls.keep, 500, "false でも他の既定は残る")
+  t.eq(config.setup({ controls = { keep = 10 } }).controls.keep, 50, "keep は 50 より小さくしない")
+  t.eq(config.setup({ controls = { keep = 99999 } }).controls.keep, 5000, "keep は 5000 まで")
+  t.eq(config.setup({ controls = { keep = "800.5" } }).controls.keep, 800, "keep は数に直す")
+  t.eq(config.setup({ controls = { keep = "x" } }).controls.keep, 500, "数でなければ既定")
+  t.eq(config.setup({ controls = { marks = { pass = "o", block = "xxx", live = 5, bogus = "b" } } }).controls.marks,
+    { pass = "o", block = "✗", unknown = "?", live = "…" }, "marks は表示幅 1〜2 の文字列だけ")
+  t.eq(config.setup({ controls = { notify = false } }).controls.notify, false, "notify = false")
+  t.eq(config.setup({ controls = { notify = "all" } }).controls.notify, "all", "notify = all")
+  t.eq(config.setup({ controls = { notify = "loud" } }).controls.notify, "bounce", "知らない notify は既定")
+  t.eq(config.defaults.controls.keep, 500, "既定の表は書き換えない")
+  config.setup({})
+end
+
+-- 7. 制御の 6 行（DESIGN-v0.2-controls §7.3）。担当 W2
+--   hooks.foreign_hooks / features は差し替えて、本物の settings.json を読まない
+do
+  local HMc = require("agentmap.health")
+  local hooks = require("agentmap.hooks")
+  local cstore = dir .. "/ctl-store"
+  vim.fn.mkdir(cstore, "p")
+  vim.env.AGENTMAP_DIR, vim.env.AGENTFLOW_DIR = cstore, nil
+  config.setup({})
+  local saved_fh, saved_ft = hooks.foreign_hooks, hooks.features
+  local function with_hooks(list, feats, fn)
+    hooks.foreign_hooks = function() return list end
+    hooks.features = function() return feats end
+    local okf, errf = pcall(fn)
+    hooks.foreign_hooks, hooks.features = saved_fh, saved_ft
+    if not okf then error(errf) end
+  end
+  -- 1・2. 包みと自己診断
+  local wrapper = HMc.wrapper_path(hooks)
+  t.matches(wrapper, "/bin/agentmap%-wrap$", "包みの場所は bin/agentmap-wrap")
+  with_hooks({}, { permission_denied = false }, run_health)
+  if vim.fn.filereadable(wrapper) == 1 then
+    t.ok(find("ok", "^Wrapper: .*/bin/agentmap%-wrap$"), "包みがあれば ok")
+    if vim.fn.executable("python3") == 1 then
+      t.ok(find("ok", "^Wrapper self%-test: exit code, stdout and stderr pass through unchanged %(%d+ ms%)$"), "自己診断が通る")
+    else
+      t.skip("python3 が無いので包みの自己診断は省く")
+    end
+  else
+    t.ok(find("error", "^Wrapper not found: "), "包みが無ければ error")
+  end
+  -- 自己診断が違う値を返したら error（偽の包みで）
+  local fake = dir .. "/fake-wrap.py"
+  vim.fn.writefile({ "import sys", "sys.stdin.read()", "print('out')", "sys.exit(0)" }, fake)
+  if vim.fn.executable("python3") == 1 then
+    local r = HMc.wrap_selftest({ "python3" }, fake)
+    t.ok(r and r.code == 0 and r.stdout == "out\n", "自己診断は実際の値を返す")
+    local saved_wp = hooks.wrapper_path
+    hooks.wrapper_path = function() return fake end
+    with_hooks({}, {}, run_health)
+    hooks.wrapper_path = saved_wp
+    t.ok(find("error", "^Wrapper self%-test failed: exit code 0, stdout \"out\\n\", stderr \"\""), "素通しでなければ error と実際の値")
+    t.eq(vim.fn.glob(dir .. "/**/agentmap-health*", false, true), {}, "自己診断の記録は残さない")
+  end
+  local r0, why0 = HMc.wrap_selftest({ "/no/such/python" }, wrapper)
+  t.ok(r0 == nil and why0 == "Python not found", "Python が無ければ自己診断は省く")
+  -- 3・4. 他人の hook
+  local LIST = {
+    { event = "PreToolUse", matcher = "Bash", wrapped = true, name = "protect-folders", real = "/bin/sh -c true", async = false,
+      command = "H='/bin/sh -c true'; W='/x/bin/agentmap-wrap'; exec python3 \"$W\" --root '" .. cstore .. "' --name 'protect-folders' -- \"$H\"" },
+    { event = "Stop", matcher = "", wrapped = true, name = "run-tests", real = "/no/such/run-tests.sh",
+      command = "W=x; exec python3 \"$W\" --root '/somewhere/else' --name 'run-tests' -- \"$H\"" },
+    { event = "SubagentStop", wrapped = true, name = "protect-folders", real = "/bin/sh", async = true,
+      command = "exec python3 w --root '" .. cstore .. "/' --name 'protect-folders' -- x" },
+    { event = "PostToolUse", matcher = "Write|Edit", wrapped = false, command = "~/bin/fmt.sh", type = "command" },
+    { event = "Stop", wrapped = false, type = "prompt" },
+  }
+  with_hooks(LIST, { permission_denied = true }, run_health)
+  t.ok(find("ok", '^Wrapped: PreToolUse Bash "protect%-folders" → /bin/sh %-c true$'), "包みありの 1 行（ok）")
+  t.ok(find("warn", '^Wrapped: Stop %* "run%-tests" → /no/such/run%-tests%.sh: /no/such/run%-tests%.sh is not an executable file'),
+    "本物が実行できなければ warn")
+  t.ok(find("warn", '^Wrapped hook "run%-tests" records to /somewhere/else, not to '), "--root が違えば warn")
+  t.ok(not find("warn", '^Wrapped hook "protect%-folders" records to'), "末尾の / だけの違いは同じ場所")
+  t.ok(find("info", '^Two or more wrapped hooks are named "protect%-folders"'), "同じ名前が 2 つなら info")
+  t.ok(find("info", '^Wrapped hook "protect%-folders" is async'), "async なら info")
+  t.ok(find("info", "^Not wrapped: 2 hook%(s%) %(PostToolUse ~/bin/fmt%.sh, Stop %(prompt%)%)%. Their blocks, failures and timeouts are read from the transcript; passes and time are not recorded%. :AgentMapWrap prints the wrapped command%.$"),
+    "包みなしの info")
+  t.ok(find("info", '^Stop hook of type "prompt" cannot be wrapped'), "command でない hook は包めないと言う")
+  t.ok(not find("warn", "^Hook .* the script "), "スクリプトの場所の warn は、無いスクリプトのときだけ")
+  -- スクリプトの場所の間違い（python3 は exit 2 を返し、包みの有無と関係なく道具が全部止まる）
+  t.eq(HMc.missing_script("python3 /no/such/hooks/check.py"), "/no/such/hooks/check.py", "無いスクリプト → その場所")
+  t.eq(HMc.missing_script("python3 $HOME/no/such/x.py"), "$HOME/no/such/x.py", "$HOME を展開して確かめる")
+  t.eq(HMc.missing_script("python3 " .. wrapper), nil, "あるファイル → nil")
+  t.eq(HMc.missing_script("python3 rel/x.py"), nil, "相対の場所は確かめない（Claude Code の作業フォルダ次第）")
+  t.eq(HMc.missing_script("python3 -c 'print(1)'"), nil, "-c は確かめない")
+  t.eq(HMc.missing_script("python3 $FOO/x.py"), nil, "知らない変数は推し量らない")
+  t.eq(HMc.missing_script("/no/such/fmt.sh /x"), nil, "最初の語が解釈器でなければ対象外（最初の語は別の行で見る）")
+  with_hooks({
+    { event = "PreToolUse", matcher = "Bash", wrapped = false, type = "command", command = "python3 /no/such/hooks/check.py" },
+    { event = "PreToolUse", matcher = "", wrapped = true, name = "pf", real = "python3 ~/no/such/pf.py",
+      command = "exec python3 w --root '" .. cstore .. "' --name 'pf' -- x" },
+  }, { permission_denied = true }, run_health)
+  t.ok(find("warn", "^Hook PreToolUse Bash: the script /no/such/hooks/check%.py in its command does not exist%. The hook fails every time it runs"),
+    "包みなしの hook：無いスクリプトに warn")
+  t.ok(find("warn", "^Hook PreToolUse %*: the script ~/no/such/pf%.py in its command does not exist"), "包んだ hook の本物：無いスクリプトに warn")
+  t.ok(find("ok", "^PermissionDenied hook: registered"), "PermissionDenied 登録あり")
+  t.ok(not find("info", "^Reading denials from the transcript is off"), "transcript は既定で読む")
+  -- 5・6
+  config.setup({ controls = { transcript = false } })
+  with_hooks({}, { permission_denied = false }, run_health)
+  t.ok(find("info", "^PermissionDenied is not registered: auto mode denials are read from the transcript only %(run :AgentMapInstallHooks to record them as they happen%)$"),
+    "PermissionDenied 未登録は info")
+  t.ok(find("info", "^Reading denials from the transcript is off: only wrapped hooks and auto mode denials are shown$"), "transcript = false")
+  t.ok(not find("info", "^Not wrapped:"), "他人の hook が無ければ行なし")
+  config.setup({ controls = false })
+  with_hooks({}, {}, run_health)
+  t.ok(find("info", "^Controls are off"), "controls = false")
+  -- features が無い古い hooks.lua でも落ちない
+  config.setup({})
+  hooks.features = nil
+  local saved_fh2 = hooks.foreign_hooks
+  hooks.foreign_hooks = nil
+  run_health()
+  hooks.features, hooks.foreign_hooks = saved_ft, saved_fh2
+  t.ok(find("info", "^PermissionDenied is not registered"), "features が無ければ未登録扱い")
+  -- 日本語
+  require("agentmap.i18n").setup("ja")
+  with_hooks({}, { permission_denied = true }, run_health)
+  t.ok(find("ok", "^PermissionDenied の hook: 登録あり"), "ja: PermissionDenied")
+  require("agentmap.i18n").setup("en")
 end
 
 -- 後片付け

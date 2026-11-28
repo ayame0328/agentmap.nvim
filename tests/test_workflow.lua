@@ -11,6 +11,7 @@ local stages = require("agentmap.stages")
 local events = require("agentmap.events")
 local store = require("agentmap.store")
 local export = require("agentmap.export")
+require("agentmap.config").setup({ direction = "right" }) -- 横向きの図と flowchart LR を前提にした試験（DESIGN-v0.2-vertical 付録 F の 2）
 local mc = require("mermaid_check")
 vim.notify = function() end
 

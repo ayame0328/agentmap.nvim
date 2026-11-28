@@ -446,7 +446,11 @@ local CLASS = {
 ---@return string
 function M.mermaid(state, s)
   s = s or prepare(state)
-  local lines = { "flowchart LR" }
+  -- 向きは設定の direction だけで決める（図の上の V は書き出しを変えない。DESIGN-v0.2-vertical 付録 F の 4）。
+  -- "right" と "auto" は今までの左から右、それ以外（既定の "down"）は上から下
+  local cfg = try("agentmap.config")
+  local dir = cfg and type(cfg.get) == "function" and (cfg.get() or {}).direction or nil
+  local lines = { (dir == "right" or dir == "auto") and "flowchart LR" or "flowchart TD" }
   local ids, used = {}, {}
   local function nid(id, prefix)
     local key = (prefix or "n_") .. "\0" .. id
@@ -812,6 +816,128 @@ function M.pause_line(state, s, p, now)
     outcome = outcome })
 end
 
+-- ------------------------------------------------------------
+-- 制御（DESIGN-v0.2-controls §6.6）。数えるのは state.lua の問い合わせ（views/controls.lua 経由）
+-- ------------------------------------------------------------
+local function ctl_views()
+  local g, cv = try("agentmap.graph"), try("agentmap.views.controls")
+  if not (g and cv) or not g.controls_enabled() then return nil end
+  return g, cv
+end
+
+--- "✓ 12 · ✗ 3 · ? 1" (groups that are 0 left out), or nil when every group is 0.
+local function ctl_marks(g, sum)
+  local mk = g.control_mark_chars()
+  local parts = {}
+  for _, k in ipairs({ "pass", "block", "unknown" }) do
+    local n = tonumber(sum[k]) or 0
+    if n > 0 then parts[#parts + 1] = mk[k] .. " " .. g.control_count_text(n) end
+  end
+  return #parts > 0 and table.concat(parts, " · ") or nil
+end
+
+--- The "## Controls" body lines for `state` (the section heading is written by to_markdown).
+--- What hooks and permissions decided comes first; the user's own gates, pauses and instructions follow in
+--- a sub-section of their own (left out when there is none) and are never counted as ✓ ✗ ?.
+function M.controls_lines(state, s)
+  local out = {}
+  local function w(l) out[#out + 1] = l or "" end
+  local g, cv = ctl_views()
+  local tot = g and g.control_totals(state) or nil
+  local own = tot and tonumber(tot.own) or 0
+  local ids = { "ROOT" }
+  for _, id in ipairs(s._ids or {}) do if id ~= "ROOT" then ids[#ids + 1] = id end end
+  -- 本人の操作の小見出し（0 件なら出さない）
+  local function own_part()
+    if own <= 0 then return end
+    local list = {}
+    for _, id in ipairs(ids) do
+      for _, c in ipairs(cv.controls_of(state, id, "own")) do list[#list + 1] = c end
+    end
+    table.sort(list, function(x, y)
+      local tx, ty = parse_iso(x.ts or x.started_at) or 0, parse_iso(y.ts or y.started_at) or 0
+      if tx ~= ty then return tx < ty end
+      return tostring(x.id) < tostring(y.id)
+    end)
+    if #list == 0 then return end
+    w("### " .. tr("controls.own_title"))
+    w()
+    w(tr("export.ctl_own_header"))
+    w("|---|---|---|---|")
+    for _, c in ipairs(list) do
+      local note = (c.verdict == "fix" or c.verdict == "not_held") and cv.reason_of(c) or nil
+      w("| " .. table.concat({
+        fmt_clock(c.ts or c.started_at), cell(c.agent_id and c.agent_id ~= "ROOT" and agent_label(s, c.agent_id) or "ROOT"),
+        cell(cv.own_label(c)), cell(note and cut(note, 300) or "-"),
+      }, " | ") .. " |")
+    end
+  end
+  if not tot or (tonumber(tot.total) or 0) + (tonumber(tot.pass) or 0) + (tonumber(tot.block) or 0) + (tonumber(tot.unknown) or 0) == 0 then
+    if own > 0 then
+      own_part()
+    else
+      w(tr("export.ctl_none"))
+    end
+    return out
+  end
+  w(cv.summary_text(tot))
+  w()
+  w("### " .. tr("export.ctl_by_title"))
+  w()
+  w(tr("export.ctl_by_header"))
+  w("|---|---|---|---|---|---|---|")
+  for _, r in ipairs(type(tot.rows) == "table" and tot.rows or {}) do
+    local wrapped = r.kind == "hook" and tr(r.wrapped == false and "export.ctl_no" or "export.ctl_yes") or "-"
+    w("| " .. table.concat({ cell(cv.label(r)), wrapped, tostring(r.pass or 0), tostring(r.block or 0), tostring(r.unknown or 0),
+      cv.fmt_ms(r.ms_avg) or "-", cv.fmt_ms(r.ms_max) or "-" }, " | ") .. " |")
+  end
+  w()
+  w("### " .. tr("export.ctl_events_title"))
+  w()
+  -- 通過以外の明細の全件（時刻順）。本人の操作は下の小見出し
+  local list = {}
+  for _, id in ipairs(ids) do
+    for _, c in ipairs(cv.controls_of(state, id, "all")) do
+      local cls = cv.class_of(state, c, s._now)
+      if cls ~= "pass" and cls ~= "own" then list[#list + 1] = c end
+    end
+  end
+  table.sort(list, function(x, y)
+    local tx, ty = parse_iso(x.ts or x.started_at) or 0, parse_iso(y.ts or y.started_at) or 0
+    if tx ~= ty then return tx < ty end
+    return tostring(x.id) < tostring(y.id)
+  end)
+  if #list == 0 then
+    w(tr("export.ctl_events_none"))
+  else
+    w(tr("export.ctl_events_header"))
+    w("|---|---|---|---|---|---|")
+    for _, c in ipairs(list) do
+      local cls = cv.class_of(state, c, s._now)
+      local tool, target = cv.looked_at(c)
+      local looked = (tool or "") .. ((target and target ~= "") and (" " .. one_line(target)) or "")
+      w("| " .. table.concat({
+        fmt_clock(c.ts or c.started_at), cell(c.agent_id and c.agent_id ~= "ROOT" and agent_label(s, c.agent_id) or "ROOT"),
+        cell(cv.label(c)), cell(cut(looked, 80)), cv.mark(cls) .. " " .. cell(c.verdict or "?"),
+        cell(cut(cv.why_of(c) or tr("detail.controls_no_reason"), 300)),
+      }, " | ") .. " |")
+    end
+  end
+  if (tonumber(state.controls_dropped) or 0) > 0 then
+    w()
+    w(tr("controls.dropped", { n = state.controls_dropped }))
+  end
+  if state.controls_truncated then
+    w()
+    w(tr("controls.truncated"))
+  end
+  if own > 0 then
+    w()
+    own_part()
+  end
+  return out
+end
+
 function M.to_markdown(state, opts)
   opts = opts or {}
   local stats = opts.stats
@@ -944,6 +1070,14 @@ function M.to_markdown(state, opts)
     { tr("export.ov_status"), run_status },
     { tr("export.ov_source"), source_text(opts.source or state.source) },
   }
+  -- 制御は一時停止の行のすぐ後ろ（全部 0 なら行ごと出さない。DESIGN-v0.2-controls §6.6）
+  do
+    local g, cv = ctl_views()
+    local tot = g and g.control_totals(state)
+    if tot and ctl_marks(g, tot) then
+      table.insert(rows, #rows - 1, { tr("export.ov_controls_label"), cv.summary_text(tot) })
+    end
+  end
   if gate_on then table.insert(rows, #rows - 1, { tr("export.ov_gate_label"), tr("export.ov_gate") }) end
   -- 権限モード auto の run の子は報告を SubagentHandback で返す（DESIGN-v0.1.2-handback §5.4）
   if (state.permission_mode or s.permission_mode) == "auto" then
@@ -1154,6 +1288,11 @@ function M.to_markdown(state, opts)
   end
   w()
 
+  w("## " .. tr("export.h_controls"))
+  w()
+  for _, l in ipairs(M.controls_lines(state, s)) do w(l) end
+  w()
+
   w("## " .. tr("export.h_checks"))
   w()
   local function v_or_missing(v)
@@ -1285,10 +1424,18 @@ function M.to_markdown(state, opts)
     end
     return true
   end
+  -- その箱の制御の 1 行（"> Controls: ✓ 12 · ✗ 3 · ? 1"。全部 0 なら nil）
+  local function controls_line(id)
+    local g = ctl_views()
+    if not g then return nil end
+    local m = ctl_marks(g, g.control_counts_of(state, id))
+    return m and tr("export.agent_controls", { marks = m }) or nil
+  end
   local function agent_out(label, a)
     local b, f, ask = a.brief, a.report_fields, a.ask
     local raw = nonempty(a.report) and a.report or (nonempty(a.last_head) and a.last_head or nil)
-    if type(b) ~= "table" and type(f) ~= "table" and type(ask) ~= "table" and not raw and not has_steps(a) then return false end
+    local cl = controls_line(a.id)
+    if type(b) ~= "table" and type(f) ~= "table" and type(ask) ~= "table" and not raw and not has_steps(a) and not cl then return false end
     w("**" .. label .. "**")
     w()
     local any_part = false
@@ -1324,18 +1471,27 @@ function M.to_markdown(state, opts)
       end
       quote_lines(raw)
     end
+    if cl then
+      if any_part or type(ask) == "table" or type(f) == "table" or raw then w(">") end
+      w(cl)
+    end
     w()
     return true
   end
   local any_out = false
   local root_said = root.last_head and root.last_head ~= ""
-  if root_said or has_steps(root) then
+  local root_cl = controls_line("ROOT")
+  if root_said or has_steps(root) or root_cl then
     w("**ROOT**")
     w()
     local st_written = steps_out(root)
     if root_said then
       if st_written then w(">") end
       quote_lines(root.last_head)
+    end
+    if root_cl then
+      if st_written or root_said then w(">") end
+      w(root_cl)
     end
     w()
     any_out = true

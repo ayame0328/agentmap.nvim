@@ -4,6 +4,7 @@
 #   1. 8 commands exist, no global keys by default
 #   2. :AgentMap on an empty store only notifies "No recorded runs"
 #   3. hooks.install() twice into a temp settings.json → the second run is "no change"
+#      (v0.2: PermissionDenied is added too, and the second run is still "no change")
 #   4. :checkhealth agentmap runs and its buffer mentions agentmap
 #   5. zero configuration: plugin/agentmap.lua registers the commands without setup();
 #      vim.g.agentmap_lang is honored; setup({ keymaps = { global = true } }) adds the keys
@@ -93,6 +94,9 @@ local saved = J.decode(table.concat(vim.fn.readfile(path), "\n"))
 ok(#saved.hooks.PreToolUse == 3, "PreToolUse は 3 組（記録・修正指示の配達・SubagentHandback の門番）でも 2 回目は変更なし")
 ok(saved.hooks.PreToolUse[3].matcher == "SubagentHandback" and saved.hooks.PreToolUse[3].hooks[1].command:find("--handback relay", 1, true) ~= nil,
   "3 組目は matcher SubagentHandback・--handback relay（DESIGN-v0.1.2-handback §6）")
+ok(saved.hooks.PermissionDenied ~= nil and saved.hooks.PermissionDenied[1].hooks[1].async == true,
+  "PermissionDenied（記録だけ・async。DESIGN-v0.2-controls §3.2）も足され、2 回目は変更なし")
+ok(hooks.features(path).permission_denied == true, "features().permission_denied = true")
 ok(saved.hooks.PreToolUse[2].hooks[1].command:find("^%[ %-e ") ~= nil, "配達の組はシェルの門番つき")
 ok(saved.hooks.PreToolUse[2].hooks[1].command:find("pause.pending", 1, true) ~= nil, "門番は pause.pending を見る（v0.1.2）")
 ok(saved.hooks.PreToolUse[2].hooks[1].command:find("steer.pending", 1, true) == nil, "既定の mode stop の門番は steer.pending を見ない（v0.1.2 steer2）")

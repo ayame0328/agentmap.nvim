@@ -3,6 +3,7 @@
 --   実行: nvim --headless --clean -u tests/minimal_init.lua -l tests/test_stage_layout.lua
 local t = require("t")
 local graph = require("agentmap.graph")
+require("agentmap.config").setup({ direction = "right" }) -- 横向きの図と flowchart LR を前提にした試験（DESIGN-v0.2-vertical 付録 F の 2）
 local renderer = require("agentmap.renderer")
 vim.o.columns, vim.o.lines = 400, 60
 

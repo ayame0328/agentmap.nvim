@@ -13,6 +13,7 @@ local function ok(cond, msg)
 end
 
 local graph = require("agentmap.graph")
+require("agentmap.config").setup({ direction = "right" }) -- 横向きの図と flowchart LR を前提にした試験（DESIGN-v0.2-vertical 付録 F の 2）
 local renderer = require("agentmap.renderer")
 local function fixture() return dofile(here .. "/fixtures/state_small.lua") end
 local NOW = 1790600000 -- 固定の「今」（経過時間の表示を安定させる）
@@ -535,6 +536,200 @@ vim.o.background = "dark"
 vim.api.nvim_set_hl(0, "AgentMapPaused", { fg = "#123456" })
 graph.setup_highlights()
 ok(vim.api.nvim_get_hl(0, { name = "AgentMapPaused" }).fg == 0x123456, "利用者の定義があればそちらが勝つ")
+
+-- 13. 制御の印（DESIGN-v0.2-controls §6.1・§11.1 W2）：箱の下の縁に組ごとの印と数
+--   s.controls / s.control_counts を直に書く（数えるのは state.lua の問い合わせ。無い間は 0 件として描く）
+local config = require("agentmap.config")
+config.setup({ direction = "right" })
+local function clean()
+  local x = fixture()
+  x.pauses, x.pause_order, x.steers, x.steer_order = {}, {}, {}, {}
+  for _, a in pairs(x.agents) do a.pauses, a.pause, a.steers = nil, nil, nil end
+  x.controls, x.control_order, x.control_counts, x.control_gone, x.ctl_rev = {}, {}, {}, {}, 0
+  return x
+end
+local function add_count(x, agent, name, f)
+  local e = { agent_id = agent, name = name, prompt_id = "none", p = 0, b = 0, a = 0, e = 0, t = 0, u = 0, n = 0, lines = 1,
+    ms_sum = 0, ms_max = 0 }
+  for k, v in pairs(f) do e[k] = v end
+  e.n = e.p + e.b + e.a + e.e + e.t + e.u
+  x.control_counts[agent .. "\0" .. name .. "\0none"] = e
+  x.ctl_rev = x.ctl_rev + 1
+end
+local function add_item(x, c)
+  x.controls[c.id] = c
+  x.control_order[#x.control_order + 1] = c.id
+  x.ctl_rev = x.ctl_rev + 1
+end
+local function with_a1()
+  local x = clean()
+  add_count(x, "a1", "protect-folders", { p = 12, b = 2, ms_sum = 42, ms_max = 5 })
+  add_item(x, { id = "p:toolu_02", kind = "permission", by = "auto_mode", verdict = "deny", reason = "[Expose Local Services]",
+    agent_id = "a1", tool_name = "Bash", target = "python3 -m http.server 8000", ts = iso(NOW - 30), sources = { hook = true } })
+  return x
+end
+-- 表示桁 c0 から幅 w を切り出す（全角を含む行でも桁で数える）
+local function slice(line, c0, w)
+  local out, col = {}, 0
+  for _, ch in ipairs(vim.fn.split(line, "\\zs")) do
+    local cw = vim.fn.strdisplaywidth(ch)
+    if col >= c0 and col + cw <= c0 + w then out[#out + 1] = ch end
+    col = col + cw
+  end
+  return table.concat(out)
+end
+local function bottom(Lx, id)
+  local n = Lx.nodes[id]
+  return slice(Lx.lines[n.y + n.h], n.x, n.w)
+end
+local stm = require("agentmap.state")
+local have_state = type(stm.control_summary) == "function" and type(stm.control_totals) == "function"
+local plain_bottom = "└" .. string.rep("─", 26) .. "┘"
+
+-- 0 件：今と 1 字も違わない（state.lua の問い合わせが無いときの図と同じ行・同じ色）
+local L0 = graph.layout(clean(), { width = 200, now = NOW })
+for _, id in ipairs({ "ROOT", "a1", "a2", "g1" }) do ok(bottom(L0, id) == plain_bottom, "0 件：" .. id .. " の下の縁は線だけ（実際: " .. bottom(L0, id) .. "）") end
+do
+  local saved_s, saved_t = stm.control_summary, stm.control_totals
+  stm.control_summary, stm.control_totals = nil, nil
+  local Lnone = graph.layout(clean(), { width = 200, now = NOW })
+  stm.control_summary, stm.control_totals = saved_s, saved_t
+  ok(vim.deep_equal(L0.lines, Lnone.lines) and vim.deep_equal(L0.marks, Lnone.marks), "0 件の図は制御の機能が無いときと同じ（行と色）")
+  -- 問い合わせが無い間は、明細があっても 0 件として描く（§14.2）
+  stm.control_summary, stm.control_totals = nil, nil
+  local Lmiss = graph.layout(with_a1(), { width = 200, now = NOW })
+  stm.control_summary, stm.control_totals = saved_s, saved_t
+  ok(bottom(Lmiss, "a1") == plain_bottom, "state.control_summary が無い間は印なし")
+end
+ok(not L0.lines[1]:find("controls", 1, true) and not L0.lines[2]:find("passed", 1, true), "0 件：見出しの合計も凡例も出さない")
+
+if not have_state then
+  ok(false, "state.control_summary / control_totals が無い（W1b の実装が要る）")
+else
+  -- a1：包み越しの p 12・b 2 と権限の拒否 1 → └ ✓12 ✗3 で始まり ┘ で終わる
+  local L1 = graph.layout(with_a1(), { width = 200, now = NOW })
+  local b1 = bottom(L1, "a1")
+  ok(b1:find("^└ ✓12 ✗3 ─") ~= nil and b1:find("┘$") ~= nil, "a1 の下の縁 └ ✓12 ✗3 …┘（実際: " .. b1 .. "）")
+  ok(vim.fn.strdisplaywidth(b1) == 28, "箱の幅は変わらない（28 桁）")
+  local r1 = L1.nodes.a1.y + L1.nodes.a1.h
+  ok(vim.fn.strdisplaywidth(L1.lines[r1]) == vim.fn.strdisplaywidth(L0.lines[r1]), "印のある行の表示幅は印なしのときと同じ")
+  ok(vim.deep_equal({ L1.nodes.a1.x, L1.nodes.a1.y, L1.nodes.a1.w, L1.nodes.a1.h }, { L0.nodes.a1.x, L0.nodes.a1.y, L0.nodes.a1.w, L0.nodes.a1.h }),
+    "箱の位置と大きさは同じ")
+  ok(#L1.lines == #L0.lines, "図の行数は同じ")
+  for _, id in ipairs({ "ROOT", "a2", "g1" }) do ok(bottom(L1, id) == plain_bottom, "制御の無い " .. id .. " は線だけ") end
+  local hr = hls_on_row(L1, r1 - 1)
+  ok(hr.AgentMapCtlPass and hr.AgentMapCtlBlock, "✓ は AgentMapCtlPass、✗ は AgentMapCtlBlock の色")
+  -- 色の範囲が印の字にかかっている
+  local okr = false
+  for _, m in ipairs(L1.marks) do
+    if m[1] == r1 - 1 and m[4] == "AgentMapCtlBlock" and L1.lines[r1]:sub(m[2] + 1, m[3]) == "✗3" then okr = true end
+  end
+  ok(okr, "AgentMapCtlBlock の範囲は「✗3」")
+  -- 見出しの合計と凡例
+  ok(L1.lines[1]:find(" · 3 agents · controls ✓12 ✗3 · updated", 1, true) ~= nil, "見出しに run の合計（実際: " .. L1.lines[1] .. "）")
+  ok(L1.lines[2]:find("✓ passed  ✗ bounced  ? no verdict", 1, true) ~= nil, "凡例に ✓ passed  ✗ bounced  ? no verdict")
+  ok(L1.lines[2]:find("no verdict", 1, true) < L1.lines[2]:find("? keys", 1, true), "凡例はキーの案内の手前")
+  -- 判定なしの ? とキーの一覧の ? を見分けられる：制御の印は「controls:」の組にまとめ、│ でキーの案内と分ける（指摘 16）
+  ok(L1.lines[2]:find("controls: ✓ passed  ✗ bounced  ? no verdict │ ? keys", 1, true) ~= nil,
+    "凡例: controls: の組と │ の後ろの ? keys（実際: " .. L1.lines[2] .. "）")
+  require("agentmap.i18n").setup("ja")
+  local Lj = graph.layout(with_a1(), { width = 200, now = NOW })
+  require("agentmap.i18n").setup("en")
+  ok(Lj.lines[2]:find("制御: ✓ 通過  ✗ 跳ね返し  ? 判定なし │ ? キー一覧", 1, true) ~= nil,
+    "ja の凡例: 制御: の組と │ の後ろの ? キー一覧（実際: " .. Lj.lines[2] .. "）")
+  config.setup({ direction = "right", controls = { marks = { pass = "o", block = "x", unknown = "!" } } })
+  local Lm = graph.layout(with_a1(), { width = 200, now = NOW })
+  config.setup({ direction = "right" })
+  ok(Lm.lines[2]:find("controls: o passed  x bounced  ! no verdict │ ? keys", 1, true) ~= nil,
+    "印の字を替えても凡例は崩れない（実際: " .. Lm.lines[2] .. "）")
+
+  -- W1b の fixture（state_small.lua の _controls を写す）でも a1 は ✓12 ✗3
+  local xf = fixture()
+  if type(xf._controls) == "table" then
+    for k, v in pairs(xf._controls) do xf[k] = v end
+    local bf = bottom(graph.layout(xf, { width = 200, now = NOW }), "a1")
+    ok(bf:find("^└ ✓12 ✗3 ─") ~= nil, "fixture の _controls を写すと a1 は ✓12 ✗3（実際: " .. bf .. "）")
+  end
+  -- ? と …（判定なし 1・実行中 1）
+  local xq = with_a1()
+  add_count(xq, "a1", "run-tests", { p = 0, t = 1, ms_sum = 30012, ms_max = 30012 })
+  add_item(xq, { id = "w:run-tests-1", kind = "hook", wrapped = true, name = "run-tests", agent_id = "a1", hook_event = "Stop",
+    live = true, started_at = iso(os.time() - 5), sources = { wrap = true } })
+  local bq = bottom(graph.layout(xq, { width = 200, now = NOW }), "a1")
+  ok(bq:find("^└ ✓12 ✗3 %?1 …1 ─") ~= nil, "✓ ✗ ? … の順（実際: " .. bq .. "）")
+  -- 999 を超えたら 999+
+  local xb = clean()
+  add_count(xb, "a1", "protect-folders", { p = 1500, b = 1 })
+  local bb = bottom(graph.layout(xb, { width = 200, now = NOW }), "a1")
+  ok(bb:find("^└ ✓999%+ ✗1 ─") ~= nil, "1500 → ✓999+（実際: " .. bb .. "）")
+  -- 幅に入らないとき：? → ✓ → … の順に落とし、✗ も入らなければ何も出さない
+  local a1q = xq.agents.a1
+  local function txt(segs)
+    local p = {}
+    for _, sg in ipairs(segs) do p[#p + 1] = sg[1] end
+    return table.concat(p)
+  end
+  ok(txt(graph.control_marks(xq, a1q, nil, 25)) == " ✓12 ✗3 ?1 …1 ", "幅 25：全部")
+  ok(txt(graph.control_marks(xq, a1q, nil, 13)) == " ✓12 ✗3 …1 ", "幅 13：? を落とす（実際: " .. txt(graph.control_marks(xq, a1q, nil, 13)) .. "）")
+  ok(txt(graph.control_marks(xq, a1q, nil, 7)) == " ✗3 …1 ", "幅 7：? と ✓ を落とす")
+  ok(txt(graph.control_marks(xq, a1q, nil, 4)) == " ✗3 ", "幅 4：… も落とす")
+  ok(#graph.control_marks(xq, a1q, nil, 3) == 0, "幅 3：✗ も入らなければ何も描かない")
+  config.setup({ direction = "right", box_w = 10 })
+  local Lw = graph.layout(xq, { width = 200, now = NOW, mode = "box" })
+  local bw = bottom(Lw, "a1")
+  ok(bw == "└ ✗3 …1 ───┘", "box_w = 10（使える幅 9）→ ? と ✓ を落とす（実際: " .. bw .. "）")
+  config.setup({ direction = "right", box_w = 11 })
+  local bw2 = bottom(graph.layout(with_a1(), { width = 200, now = NOW, mode = "box" }), "a1")
+  ok(bw2 == "└ ✓12 ✗3 ───┘", "box_w = 11 → ✓12 ✗3 が入る（実際: " .. bw2 .. "）")
+  config.setup({ direction = "right" })
+  -- 印の字を ASCII に替える（表示幅 1〜2 でない字は既定に戻す）
+  config.setup({ direction = "right", controls = { marks = { pass = "o", block = "x", unknown = "abc" } } })
+  local bm = bottom(graph.layout(xq, { width = 200, now = NOW }), "a1")
+  ok(bm:find("^└ o12 x3 %?1 …1 ─") ~= nil, "marks = o / x、幅 3 の字は既定の ?（実際: " .. bm .. "）")
+  config.setup({ direction = "right" })
+  -- Workflow・HUMAN CHECK・門には出さない
+  local xw = with_a1()
+  xw.agents.a1.kind = "workflow"
+  ok(#graph.control_marks(xw, xw.agents.a1, nil) == 0, "Workflow の箱には印なし")
+  local xg = clean()
+  add_count(xg, "a2", "protect-folders", { b = 4 })
+  local Lg2 = graph.layout(xg, { width = 200, now = NOW })
+  ok(bottom(Lg2, "a2"):find("^└ ✗4 ─") ~= nil, "a2 の箱には ✗4")
+  ok(not bottom(Lg2, "gate:a2"):find("✗", 1, true), "門（Review）の箱には出さない（実際: " .. bottom(Lg2, "gate:a2") .. "）")
+  local sc2 = dofile(here .. "/fixtures/state_check.lua")
+  sc2.controls, sc2.control_order, sc2.control_counts, sc2.ctl_rev = {}, {}, {}, 0
+  for _, aid in ipairs({ "ROOT", "a1", "a2" }) do add_count(sc2, aid, "protect-folders", { b = 1 }) end
+  local LC2 = graph.layout(sc2, { width = 400, now = NOW, mode = "box" })
+  for id, nd in pairs(LC2.nodes) do
+    if nd.kind == "check" then ok(not bottom(LC2, id):find("✗", 1, true), "HUMAN CHECK の箱には出さない: " .. id) end
+  end
+  ok(bottom(LC2, "a2"):find("✗1", 1, true) ~= nil, "同じ図の Agent の箱には出る")
+  -- 木の表示：行の最後に同じ印
+  local Lt2 = graph.layout(with_a1(), { width = 200, now = NOW, mode = "tree" })
+  local trow2
+  for _, l in ipairs(Lt2.lines) do if l:find("[1]", 1, true) then trow2 = l end end
+  ok(trow2 and trow2:find(" ✓12 ✗3$") ~= nil, "木の行の最後に ✓12 ✗3（実際: " .. tostring(trow2) .. "）")
+  local Lt0 = graph.layout(clean(), { width = 200, now = NOW, mode = "tree" })
+  ok(vim.deep_equal(Lt0.lines, graph.layout(clean(), { width = 200, now = NOW, mode = "tree" }).lines)
+    and not table.concat(Lt0.lines, "\n"):find("✓", 1, true), "0 件の木には印なし")
+  -- controls = false：印・見出し・凡例とも出さない
+  config.setup({ direction = "right", controls = false })
+  local Lf = graph.layout(with_a1(), { width = 200, now = NOW })
+  ok(bottom(Lf, "a1") == plain_bottom and not Lf.lines[1]:find("controls", 1, true) and not Lf.lines[2]:find("bounced", 1, true),
+    "controls = false なら何も出さない")
+  config.setup({ direction = "right" })
+end
+
+-- 4 つの色（default = true。利用者の定義が勝つ）
+--   （図を描いたときに ensure_highlights が一度定義している。リンクの既定はそれを見る）
+graph.setup_highlights()
+ok(vim.api.nvim_get_hl(0, { name = "AgentMapCtlPass" }).link == "DiagnosticOk", "AgentMapCtlPass → DiagnosticOk（実際: " .. vim.inspect(vim.api.nvim_get_hl(0, { name = "AgentMapCtlPass" })) .. "）")
+ok(vim.api.nvim_get_hl(0, { name = "AgentMapCtlBlock" }).link == "DiagnosticError", "AgentMapCtlBlock → DiagnosticError")
+ok(vim.api.nvim_get_hl(0, { name = "AgentMapCtlUnknown" }).link == "DiagnosticWarn", "AgentMapCtlUnknown → DiagnosticWarn")
+ok(vim.api.nvim_get_hl(0, { name = "AgentMapCtlLive" }).link == "AgentMapRunning", "AgentMapCtlLive → AgentMapRunning")
+vim.api.nvim_set_hl(0, "AgentMapCtlBlock", { fg = "#abcdef" })
+graph.setup_highlights()
+ok(vim.api.nvim_get_hl(0, { name = "AgentMapCtlBlock" }).fg == 0xabcdef, "利用者の AgentMapCtlBlock が勝つ")
 
 io.write(string.format("test_render: %d ok, %d NG\n", passes, fails))
 os.exit(fails == 0 and 0 or 1)

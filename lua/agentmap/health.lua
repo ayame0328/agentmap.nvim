@@ -6,7 +6,7 @@
 local M = {}
 
 --- Claude Code version the hook payloads were last verified with.
-M.VERIFIED_CLAUDE_CODE = "2.1.294"
+M.VERIFIED_CLAUDE_CODE = "2.1.332"
 
 local function t(key, vars)
   return require("agentmap.i18n").t(key, vars)
@@ -509,6 +509,196 @@ function M.check()
   else
     h.warn(t("health.sendmessage_missing"))
   end
+
+  -- 19. 制御（DESIGN-v0.2-controls §7.3）
+  M.check_controls(h, config, hooks, spath)
+end
+
+--- Path of bin/agentmap-wrap (hooks.wrapper_path() when present, else next to the collector).
+function M.wrapper_path(hooks)
+  hooks = hooks or require("agentmap.hooks")
+  if type(hooks.wrapper_path) == "function" then
+    local ok, p = pcall(hooks.wrapper_path)
+    if ok and type(p) == "string" then return p end
+  end
+  return (hooks.collector_path():gsub("agentmap%-collect$", "agentmap-wrap"))
+end
+
+--- Run the wrapper around `sh -c 'cat >/dev/null; echo out; echo err >&2; exit 2'` with a temporary
+--- record store. Returns { code, stdout, stderr, ms } or nil, why.
+function M.wrap_selftest(py, wrapper)
+  if not (type(py) == "table" and executable(py)) then return nil, "Python not found" end
+  if vim.fn.executable("sh") ~= 1 then return nil, "sh not found" end
+  local tmp = vim.fn.tempname()
+  local argv = vim.list_extend(vim.deepcopy(py), { wrapper, "--root", tmp, "--name", "agentmap-health", "--",
+    "cat >/dev/null; echo out; echo err >&2; exit 2" })
+  local t0 = vim.uv.hrtime()
+  local ok, obj = pcall(function()
+    return vim.system(argv, { text = true, stdin = '{"hook_event_name":"PreToolUse","session_id":"agentmap-health"}' }):wait(10000)
+  end)
+  local ms = math.floor((vim.uv.hrtime() - t0) / 1e6 + 0.5)
+  pcall(vim.fn.delete, tmp, "rf")
+  if not ok or not obj then return nil, tostring(obj) end
+  return { code = obj.code, stdout = obj.stdout or "", stderr = obj.stderr or "", ms = ms }
+end
+
+-- command の最初の語（~ と $HOME を展開）が実行できるか
+local function first_word_runs(real)
+  local w = tostring(real or ""):match("^%s*'([^']+)'") or tostring(real or ""):match("^%s*\"([^\"]+)\"")
+    or tostring(real or ""):match("^%s*(%S+)")
+  if not w then return false, "" end
+  local p = vim.fn.expand((w:gsub("^%$HOME", "~"):gsub("^%${HOME}", "~")))
+  return vim.fn.executable(p) == 1, w
+end
+
+-- 単純な語の切り分け（'…' と "…" を 1 語に。$( ) やバッククォートなど読めない形は nil）
+local function split_words(cmd)
+  cmd = tostring(cmd or "")
+  if cmd:find("[`|;&<>()]") or cmd:find("%$%(") then return nil end
+  local out, i, n = {}, 1, #cmd
+  while i <= n do
+    local c = cmd:sub(i, i)
+    if c:match("%s") then
+      i = i + 1
+    else
+      local w = ""
+      while i <= n and not cmd:sub(i, i):match("%s") do
+        local q = cmd:sub(i, i)
+        if q == "'" or q == '"' then
+          local j = cmd:find(q, i + 1, true)
+          if not j then return nil end
+          w = w .. cmd:sub(i + 1, j - 1)
+          i = j + 1
+        else
+          w = w .. q
+          i = i + 1
+        end
+      end
+      out[#out + 1] = w
+    end
+  end
+  return out
+end
+
+-- 読み込むスクリプトを引数に取るもの（`python3 /path/x.py` の /path/x.py を確かめる）
+local INTERP = { python = true, node = true, bash = true, sh = true, zsh = true, ruby = true, perl = true,
+  deno = true, bun = true, php = true }
+
+--- The script file a hook command runs through an interpreter, when it does not exist (`python3 ~/hooks/x.py`
+--- with no ~/hooks/x.py). nil when there is none, when it exists, or when the command cannot be read safely.
+--- ~, $HOME and $CLAUDE_PROJECT_DIR (taken as the current folder) are expanded; other variables are not guessed.
+function M.missing_script(cmd)
+  local words = split_words(cmd)
+  if not words or #words < 2 then return nil end
+  local first = (words[1]:match("([^/\\]+)$") or words[1]):match("^(%a+)") -- python3.12 → python
+  if not INTERP[first] then return nil end
+  for k = 2, #words do
+    local w = words[k]
+    if w == "-c" or w == "-e" or w == "-m" or w == "-" then return nil end -- 文字列・モジュールを動かす形
+    if not w:match("^%-") then
+      if words[k - 1]:match("^%-%-") then return nil end -- 値を取る長い選択肢の値かもしれない
+      local cwd = (vim.fn.getcwd():gsub("%%", "%%%%"))
+      local p = w
+      for _, v in ipairs({ { "HOME", "~" }, { "CLAUDE_PROJECT_DIR", cwd } }) do
+        for _, form in ipairs({ "%$" .. v[1], "%${" .. v[1] .. "}" }) do
+          p = p:gsub("^" .. form .. "$", v[2]):gsub("^" .. form .. "/", v[2] .. "/")
+        end
+      end
+      if p:find("%$") or p:find("[*?%[]") then return nil end
+      -- 相対の場所は Claude Code の作業フォルダ次第なので確かめない
+      if not (p:match("^/") or p:match("^~") or p:match("^%a:[/\\]")) then return nil end
+      p = vim.fn.expand(p)
+      if vim.uv.fs_stat(p) == nil then return w end
+      return nil
+    end
+  end
+  return nil
+end
+
+local function root_of_command(cmd)
+  cmd = tostring(cmd or "")
+  return cmd:match("%-%-root%s+'([^']*)'") or cmd:match("%-%-root%s+\"([^\"]*)\"") or cmd:match("%-%-root%s+([^%s;]+)")
+end
+
+local function norm_dir(p)
+  return (vim.fn.expand(p or ""):gsub("[/\\]+$", ""))
+end
+
+--- The 6 controls lines of :checkhealth agentmap (DESIGN-v0.2-controls §7.3).
+function M.check_controls(h, config, hooks, spath)
+  local ccfg = config.get().controls or {}
+  if ccfg.enabled == false then h.info(t("health.controls_off")) end
+  -- 1. 包みがあり読める
+  local wrapper = M.wrapper_path(hooks)
+  local have = vim.fn.filereadable(wrapper) == 1
+  if have then
+    h.ok(t("health.wrap_ok", { path = wrapper }))
+  else
+    h.error(t("health.wrap_missing", { path = wrapper }))
+  end
+  -- 2. 自己診断（素通しになっているか）
+  if have then
+    local r, why = M.wrap_selftest(config.python(), wrapper)
+    if not r then
+      h.info(t("health.wrap_selftest_skip", { why = why or "?" }))
+    elseif r.code == 2 and r.stdout == "out\n" and r.stderr == "err\n" then
+      h.ok(t("health.wrap_selftest_ok", { ms = r.ms }))
+    else
+      h.error(t("health.wrap_selftest_bad", { code = tostring(r.code), stdout = vim.inspect(r.stdout), stderr = vim.inspect(r.stderr) }))
+    end
+  end
+  -- 3・4. settings.json の他人の hook（今の時点）
+  local list = {}
+  if type(hooks.foreign_hooks) == "function" then
+    local ok, r = pcall(hooks.foreign_hooks)
+    if ok and type(r) == "table" then list = r end
+  end
+  local store = norm_dir(config.root())
+  local names, plain = {}, {}
+  for _, x in ipairs(list) do
+    local matcher = (x.matcher == nil or x.matcher == "") and "*" or tostring(x.matcher)
+    if x.wrapped then
+      local name = tostring(x.name or "?")
+      local okx, w = first_word_runs(x.real)
+      local vars = { event = tostring(x.event or "?"), matcher = matcher, name = name, real = tostring(x.real or "?"), cmd = w }
+      if okx then h.ok(t("health.wrapped_hook", vars)) else h.warn(t("health.wrapped_not_exec", vars)) end
+      local miss = M.missing_script(x.real)
+      if miss then h.warn(t("health.script_missing", { event = vars.event, matcher = matcher, path = miss })) end
+      local root = root_of_command(x.command)
+      if root and norm_dir(root) ~= store then
+        h.warn(t("health.wrapped_root_differs", { name = name, root = root, store = store }))
+      end
+      names[name] = (names[name] or 0) + 1
+      if names[name] == 2 then h.info(t("health.wrapped_dup_name", { name = name })) end
+      if x.async then h.info(t("health.wrapped_async", { name = name })) end
+    else
+      if x.type ~= nil and x.type ~= "command" then
+        h.info(t("health.not_wrappable", { event = tostring(x.event or "?"), type = tostring(x.type) }))
+      end
+      local miss = (x.type == nil or x.type == "command") and M.missing_script(x.command) or nil
+      if miss then h.warn(t("health.script_missing", { event = tostring(x.event or "?"), matcher = matcher, path = miss })) end
+      local c = tostring(x.command or x.real or ("(" .. tostring(x.type or "?") .. ")"))
+      if vim.fn.strchars(c) > 30 then c = "…" .. vim.fn.strcharpart(c, vim.fn.strchars(c) - 29) end
+      plain[#plain + 1] = tostring(x.event or "?") .. " " .. c
+    end
+  end
+  if #plain > 0 then
+    local shown = vim.list_slice(plain, 1, 3)
+    h.info(t("health.not_wrapped", { n = #plain, list = table.concat(shown, ", ") .. (#plain > 3 and ", …" or "") }))
+  end
+  -- 5. PermissionDenied の登録（任意）
+  local feats
+  if type(hooks.features) == "function" then
+    local ok, f = pcall(hooks.features, spath)
+    if ok and type(f) == "table" then feats = f end
+  end
+  if feats and feats.permission_denied then
+    h.ok(t("health.permission_denied_ok"))
+  else
+    h.info(t("health.permission_denied_missing"))
+  end
+  -- 6. transcript から読まない設定
+  if ccfg.transcript == false then h.info(t("health.controls_transcript_off")) end
 end
 
 return M

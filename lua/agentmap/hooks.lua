@@ -22,12 +22,18 @@
 --     steer.handback "deny" (or mode deny / context): [ -e steer.pending ] || [ -e pause.pending ] || exit 0;
 --                                       exec <record> --steer --mode <mode> --handback deny --pause --max-wait <s>
 --   The recording PreToolUse matcher also lists SubagentHandback (the report about to be handed back).
+--   Controls (DESIGN-v0.2-controls §7): PermissionDenied is recorded (async, optional: status() ignores it).
+--   wrap_command() builds the command that runs a user's checking hook through bin/agentmap-wrap (never
+--   written by agentmap); foreign_hooks() lists the hooks that are not ours, wrapped or not.
 local J = require("agentmap.jsonfmt")
 local i18n = require("agentmap.i18n")
 
 local M = {}
 
 M.MARK = "agentmap-collect"
+-- 利用者の検査 hook を包む command の印（DESIGN-v0.2-controls §7）。is_ours() はこれを見ない
+-- （包み越しの検査 hook は利用者のもので、install の対象にならない）
+M.WRAP_MARK = "agentmap-wrap"
 -- 改名前の名前。古い登録も「自分の分」として置き換える（残すと記録が二重になる。S3）
 M.LEGACY_MARKS = { "agentflow-collect" }
 
@@ -52,6 +58,9 @@ M.EVENTS = {
   -- SendMessage は親経由の修正指示が渡った事実（DESIGN-v0.1.2-steer2 §4.5）
   { "PostToolUse", "Agent|AskUserQuestion|Write|Edit|MultiEdit|NotebookEdit|Bash|EnterWorktree|ExitWorktree|TaskCreate|TaskUpdate|TaskList|SendMessage" },
   { "PostToolUseFailure", "Agent|AskUserQuestion" },
+  -- auto モードの分類器の拒否（DESIGN-v0.2-controls §3.2）。記録だけ・async。任意（optional）：登録が無くても
+  -- status() は installed のまま（v0.1.2 の登録で s・x が止まらない）。features().permission_denied が有無を返す
+  { "PermissionDenied", nil, { optional = true } },
   { "SubagentStart" },
   -- 記録＋配達（終わろうとした瞬間にも届けるため同期。配達しない設定なら今までの記録だけ）
   { "SubagentStop", nil, { sync = true, steer = true, record = true } },
@@ -112,7 +121,8 @@ M._pause_cfg = pause_cfg
 ---   SubagentStop / Stop deliver (and wait) when steer.enabled or pause.enabled,
 ---   otherwise they go back to recording only. The PreToolUse hook for SubagentHandback is kept while
 ---   pause.enabled, or while steer.enabled with the hand-back route "deny" (steer.handback = "deny", or
----   mode deny / context); with "relay" it only waits for a pause.
+---   mode deny / context); with "relay" it only waits for a pause. Entries with { optional = true }
+---   (PermissionDenied) are always returned; status() leaves them out of its comparison.
 ---@param scfg? table|false
 ---@param pcfg? table|false
 ---@return table[] list of { event, matcher?, opts? }
@@ -559,10 +569,12 @@ local function each_ours(hk, fn)
 end
 
 local function features_of(hk)
-  local f = { steer = false, pause = false, at_stop = false, sendmessage = false, handback = false }
+  local f = { steer = false, pause = false, at_stop = false, sendmessage = false, handback = false,
+    permission_denied = false }
   local delivery, with_pause = 0, 0
   each_ours(hk, function(ev, matcher, h)
     local cmd = h.command
+    if ev == "PermissionDenied" then f.permission_denied = true end
     if ev == "PostToolUse" and type(matcher) == "string" then
       for w in matcher:gmatch("[^|]+") do
         if w == "SendMessage" then f.sendmessage = true end
@@ -614,11 +626,15 @@ end
 ---                  (DESIGN-v0.1.2-handback §6); false when that hook is not registered
 ---   guard_timeout  the timeout of the PreToolUse delivery hooks (0 when it has none; nil when not registered)
 ---   stop_timeout   the smallest timeout of the SubagentStop / Stop delivery hooks (same rules)
+---   permission_denied  one of ours is registered for PermissionDenied (DESIGN-v0.2-controls §7.1; optional)
 ---@param path? string default: default_path()
----@return table { steer: boolean, pause: boolean, at_stop: boolean, sendmessage: boolean, handback: string|false, mode?: string, max_wait?: integer, guard_timeout?: number, stop_timeout?: number }
+---@return table { steer: boolean, pause: boolean, at_stop: boolean, sendmessage: boolean, handback: string|false, permission_denied: boolean, mode?: string, max_wait?: integer, guard_timeout?: number, stop_timeout?: number }
 function M.features(path)
   local hk = read_hooks(path)
-  if not hk then return { steer = false, pause = false, at_stop = false, sendmessage = false, handback = false } end
+  if not hk then
+    return { steer = false, pause = false, at_stop = false, sendmessage = false, handback = false,
+      permission_denied = false }
+  end
   return features_of(hk)
 end
 
@@ -634,6 +650,8 @@ end
 ---   "partial"   some events have ours, some not
 ---   "missing"   none (or no / unreadable file)
 --- Other differences of the command text (paths, quoting) are not compared.
+--- Optional events (PermissionDenied, DESIGN-v0.2-controls §7.1) are left out of the comparison: with or
+--- without them the state is the same (install() still adds them; features().permission_denied tells).
 ---@param path? string default: default_path()
 ---@param scfg? table|false steering settings (default: config.get().steer)
 ---@param pcfg? table|false pause settings (default: config.get().pause)
@@ -642,19 +660,27 @@ function M.status(path, scfg, pcfg)
   local hk = read_hooks(path)
   if not hk then return "missing" end
   -- 登録されている自分の分の (イベント, matcher) の組と、自分の分があるイベント
+  -- 任意の登録（PermissionDenied）のイベントは比べない（必須の組と同じイベントには置かない）
+  local optional = {}
+  for _, e in ipairs(M.EVENTS) do
+    if e[3] and e[3].optional then optional[e[1]] = true end
+  end
   local have, have_ev = {}, {}
   each_ours(hk, function(ev, matcher)
+    if optional[ev] then return end
     have[ev .. "\0" .. tostring(matcher or "")] = true
     have_ev[ev] = true
   end)
   local want, want_ev, n_ev, found = {}, {}, 0, 0
   for _, e in ipairs(M.events(scfg, pcfg)) do
+    if optional[e[1]] then goto continue end
     want[e[1] .. "\0" .. (e[2] or "")] = true
     if not want_ev[e[1]] then
       want_ev[e[1]] = true
       n_ev = n_ev + 1
       if have_ev[e[1]] then found = found + 1 end
     end
+    ::continue::
   end
   if found == 0 then return "missing" end
   if found < n_ev then return "partial" end
@@ -678,6 +704,143 @@ function M.status(path, scfg, pcfg)
   -- 報告を SubagentHandback で返す子の門番の語（relay / deny）が設定と違えば outdated（DESIGN-v0.1.2-handback §6）
   if c.enabled and f.handback and f.handback ~= c.handback then return "outdated" end
   return "installed"
+end
+
+
+-- ============================================================ 検査 hook の包み（DESIGN-v0.2-controls §7）
+
+--- Absolute path of the bundled wrapper (<plugin>/bin/agentmap-wrap, forward slashes).
+---@return string
+function M.wrapper_path()
+  return M.plugin_dir() .. "/bin/agentmap-wrap"
+end
+
+--- 検査の名前に使える形（[A-Za-z0-9._-] の 1〜40 字）。無ければ command の最初の語の basename から作る
+local function wrap_name(name, real)
+  if type(name) == "string" and name:match("^[%w%._%-]+$") and #name <= 40 then return name end
+  local first = tostring(real or ""):match("^%s*(%S+)") or ""
+  first = first:gsub("^['\"]", ""):gsub("['\"]$", "")
+  local base = first:match("([^/\\]+)$") or ""
+  base = base:gsub("[^%w%._%-]", "_"):sub(1, 40)
+  return base ~= "" and base or "hook"
+end
+M._wrap_name = wrap_name
+
+--- The command that runs a user's checking hook through the wrapper (DESIGN-v0.2-controls §7.1):
+---   H='<real>'; W='<plugin>/bin/agentmap-wrap'; if [ -r "$W" ] && command -v '<python>' >/dev/null 2>&1;
+---   then exec '<python>' "$W" --root '<root>' --name '<name>' -- "$H"; else exec sh -c "$H"; fi
+--- Without the wrapper or Python the real command still runs directly (the check never silently disappears).
+--- Only builds a string: agentmap never writes it into settings.json (decision 2, V62).
+---@param real string the hook's current command
+---@param opts? { name?: string, root?: string, python?: string[], wrapper?: string }
+---   name     check name (default: basename of the first word of real); root (default: config.root());
+---   python   interpreter words (default: config.python()); wrapper (default: wrapper_path())
+---@return string|nil cmd, string|nil err  err = "python" when no Python was found, "command" when real is empty
+function M.wrap_command(real, opts)
+  opts = opts or {}
+  if type(real) ~= "string" or not real:match("%S") then return nil, "command" end
+  local py = opts.python or config().python()
+  if not py or #py == 0 then return nil, "python" end
+  local pyw = {}
+  for _, w in ipairs(py) do pyw[#pyw + 1] = M.quote(w) end
+  local root = opts.root or config().root()
+  return "H=" .. M.quote(real) .. "; W=" .. M.quote(slashes(opts.wrapper or M.wrapper_path()))
+    .. '; if [ -r "$W" ] && command -v ' .. pyw[1] .. " >/dev/null 2>&1; then exec "
+    .. table.concat(pyw, " ") .. ' "$W" --root ' .. M.quote(slashes(root)) .. " --name "
+    .. M.quote(wrap_name(opts.name, real)) .. ' -- "$H"; else exec sh -c "$H"; fi'
+end
+
+--- POSIX の単引用符の並び（'a'\''b' の形）を 1 つ戻す。s の i 文字目から読み、(値, 次の位置) を返す
+local function unquote_at(s, i)
+  local out = {}
+  while i <= #s do
+    local c = s:sub(i, i)
+    if c == "'" then
+      local j = s:find("'", i + 1, true)
+      if not j then return nil end
+      out[#out + 1] = s:sub(i + 1, j - 1)
+      i = j + 1
+    elseif s:sub(i, i + 1) == "\\'" then
+      out[#out + 1] = "'"
+      i = i + 2
+    else
+      break
+    end
+  end
+  return table.concat(out), i
+end
+
+--- 包んだ command から、包まれている本物の command を取り出す（H='…' の中身、無ければ " -- " の後ろ）
+local function wrapped_real(cmd)
+  if cmd:sub(1, 2) == "H=" then
+    if cmd:sub(3, 3) == "'" then
+      local v = unquote_at(cmd, 3)
+      if v then return v end
+    else
+      local v = cmd:match("^H=([^;%s]+)")
+      if v then return v end
+    end
+  end
+  local rest = cmd:match(" %-%- (.*)$")
+  if not rest then return nil end
+  if rest:sub(1, 1) == "'" then
+    local v, j = unquote_at(rest, 1)
+    if v and j > #rest then return v end
+  end
+  return rest
+end
+M._wrapped_real = wrapped_real
+
+--- Checking hooks that are not ours, from the user settings.json and the project's .claude/settings.json and
+--- .claude/settings.local.json (DESIGN-v0.2-controls §7.2). Hooks of agentmap itself (is_ours) are left out.
+---@param opts? { cwd?: string, path?: string }  cwd: project folder (default getcwd()); path: user settings
+---@return table[] { { event, matcher, command, wrapped, name, real, timeout, async, path, type }, ... }
+---   wrapped: the command contains WRAP_MARK (only for type "command"); name: its --name; real: the wrapped command
+function M.foreign_hooks(opts)
+  opts = opts or {}
+  local cwd = slashes(opts.cwd or vim.fn.getcwd()):gsub("/+$", "")
+  local paths = { opts.path or M.default_path(), cwd .. "/.claude/settings.json", cwd .. "/.claude/settings.local.json" }
+  local out, seen = {}, {}
+  for _, p in ipairs(paths) do
+    local key = vim.uv.fs_realpath(p) or p
+    if not seen[key] then
+      seen[key] = true
+      local hk = read_hooks(p)
+      local events = {}
+      if hk then
+        for ev in pairs(hk) do events[#events + 1] = ev end
+        table.sort(events)
+      end
+      for _, ev in ipairs(events) do
+        local list = hk[ev]
+        for _, group in ipairs(type(list) == "table" and list or {}) do
+          if type(group) == "table" and type(group.hooks) == "table" then
+            for _, h in ipairs(group.hooks) do
+              if type(h) == "table" and not is_ours(h) then
+                local typ = type(h.type) == "string" and h.type or "command"
+                local cmd = type(h.command) == "string" and h.command or nil
+                local wrapped = typ == "command" and cmd ~= nil and cmd:find(M.WRAP_MARK, 1, true) ~= nil
+                out[#out + 1] = {
+                  event = ev,
+                  matcher = type(group.matcher) == "string" and group.matcher or nil,
+                  command = cmd,
+                  wrapped = wrapped,
+                  -- 本物の command（H='…'）の中の --name を拾わないよう、"$W" の後ろから探す
+                  name = wrapped and cmd:match("%-%-name[ =]'?([%w%._%-]+)", cmd:find('"$W"', 1, true) or 1) or nil,
+                  real = wrapped and wrapped_real(cmd) or nil,
+                  timeout = tonumber(h.timeout),
+                  async = h.async == true,
+                  path = p,
+                  type = typ,
+                }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return out
 end
 
 return M

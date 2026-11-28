@@ -167,4 +167,17 @@ return {
   ["export.ov_permission_label"] = "Permission mode",
   ["export.steer_join"] = ", ",
   ["export.ov_handback"] = "Sub-agents report through SubagentHandback (permission mode auto)",
+  -- v0.2 controls (DESIGN-v0.2-controls §6.6)
+  ["export.h_controls"] = "Controls",
+  ["export.ov_controls_label"] = "Controls",
+  ["export.ctl_none"] = "No controls recorded.",
+  ["export.ctl_by_title"] = "By control",
+  ["export.ctl_by_header"] = "| Control | Wrapped | ✓ | ✗ | ? | Avg | Max |",
+  ["export.ctl_events_title"] = "Bounced and no verdict (all of them; passes are counted only)",
+  ["export.ctl_events_header"] = "| Time | Agent | Control | Looked at | Verdict | Why |",
+  ["export.ctl_events_none"] = "None.",
+  ["export.ctl_yes"] = "yes",
+  ["export.ctl_no"] = "no",
+  ["export.ctl_own_header"] = "| Time | Agent | What you did | Instruction or note |",
+  ["export.agent_controls"] = "> Controls: %{marks}",
 }

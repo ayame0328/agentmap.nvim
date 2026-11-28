@@ -15,6 +15,7 @@
 #    - 報告を SubagentHandback で返す子（DESIGN-v0.1.2-handback）：permission_mode・agent_message・返す直前の報告・
 #      report_via、SubagentStop では block せず skipped、PreToolUse:SubagentHandback の --handback relay / deny
 #    - 保存先の決め方（--root → AGENTMAP_DIR → AGENTFLOW_DIR → XDG_DATA_HOME）
+#    - PermissionDenied（DESIGN-v0.2-controls §3.2）: reason_head・target・keys だけ。何も返さない
 #  使い方: bash tests/test_collector.sh [--regen-fixture]
 #    --regen-fixture を付けると fixtures/hooks_probe.jsonl と fixtures/hooks_tasks.jsonl を作り直す
 #  本物の保存先（~/.local/share）には書かない（AGENTMAP_DIR を一時フォルダにする）
@@ -1083,6 +1084,61 @@ check(h.get("permissionDecision") == "deny" and "context mode" in h.get("permiss
 s8 = put_steer("bogus", 1791400000009)
 code, out, err, dt = call(pre_hb, "--steer", "--mode", "deny", "--handback", "bogus")
 check(out == "" and os.path.exists(os.path.join(sdir, s8 + ".json")), "(h5) unknown --handback word: treated as absent")
+sys.exit(1 if bad else 0)
+PY
+
+# 4b) PermissionDenied（auto モードの分類器の拒否。DESIGN-v0.2-controls §3.2）
+python3 - "$COLLECT" "$TMP/pd" <<'PY' || FAIL=1
+import json, os, subprocess, sys
+collect, root = sys.argv[1], sys.argv[2]
+bad = []
+def check(c, msg):
+    print(("  ok   " if c else "  FAIL ") + msg)
+    if not c: bad.append(msg)
+base = {"session_id": "s-pd", "hook_event_name": "PermissionDenied", "cwd": "/home/user/work/demo",
+        "transcript_path": "/home/user/.claude/projects/-home-user-work-demo/s-pd.jsonl", "prompt_id": "p1",
+        "agent_id": "a1", "agent_type": "general-purpose", "permission_mode": "auto", "tool_name": "Bash",
+        "tool_use_id": "toolu_02", "tool_input": {"command": "python3 -m http.server 8000 --bind 0.0.0.0 # token=abc123\nsecond line"},
+        "reason": "[Expose Local Services]"}
+hp = os.path.join(root, "projects", "-home-user-work-demo", "runs", "s-pd", "hooks.jsonl")
+def call(d):
+    p = subprocess.run(["python3", collect, "--root", root], input=json.dumps(d).encode(), capture_output=True)
+    return p.returncode, p.stdout, p.stderr, json.loads(open(hp).read().splitlines()[-1])
+code, out, err, r = call(base)
+check(code == 0 and out == b"" and err == b"", "PermissionDenied: exit 0, nothing on stdout / stderr (no answer, no retry)")
+check(r.get("reason_head") == "[Expose Local Services]", "reason_head")
+check(r.get("target") == "python3 -m http.server 8000 --bind 0.0.0.0 # token=***", "target = first line of the command, redacted")
+check(r.get("keys") == sorted(base.keys()), "keys = the payload's field names, sorted")
+check("tool_input" not in r and "reason" not in r and "abc123" not in json.dumps(r), "tool_input / reason / the secret are not stored")
+check(r.get("tool_name") == "Bash" and r.get("tool_use_id") == "toolu_02" and r.get("agent_id") == "a1", "tool_name / tool_use_id / agent_id")
+fx = [json.loads(l) for l in open(os.path.join(os.path.dirname(collect), "..", "tests", "fixtures", "hooks_controls.jsonl"))][3]
+check(sorted(k for k in r if not k.startswith("_")) == sorted(set(k for k in fx if not k.startswith("_")) | {"transcript_path", "agent_type"}),
+      "same fields as the fixture line (§4.1) plus transcript_path / agent_type")
+d = dict(base, reason={"type": "classifier"})
+code, out, err, r = call(d)
+check(code == 0 and "reason_head" not in r, "reason that is not a string -> no reason_head")
+many = dict(base, **{"extra_field_%02d_%s" % (i, "x" * 50): i for i in range(40)})
+code, out, err, r = call(many)
+check(len(r.get("keys") or []) == 30 and all(len(k) <= 40 for k in r["keys"]) and r["keys"] == sorted(r["keys"]),
+      "keys: at most 30, each at most 40 characters, sorted")
+d = dict(base, tool_name="Write", tool_input={"file_path": "/home/user/work/demo/" + "d/" * 80 + "f.txt", "content": "SECRET BODY"})
+code, out, err, r = call(d)
+check(r.get("target", "").startswith("…") and r["target"].endswith("/f.txt") and len(r["target"]) == 120 and "SECRET" not in json.dumps(r),
+      "Write: target = the last 120 characters of file_path, no content")
+d = dict(base, tool_name="mcp__x__y", tool_input={"q": 1})
+code, out, err, r = call(d)
+check("target" not in r, "unknown tool -> no target")
+# 伏せ字の取りこぼし（初回レビューの指摘 12）が target でも伏せられる。偽の秘密は hunter2 / AbC123
+for cmd, want in (("mysql -u root -phunter2 appdb", "mysql -u root -p*** appdb"),
+                  ("git clone https://bob:hunter2@example.invalid/r.git", "git clone https://bob:***@example.invalid/r.git"),
+                  ("curl -u bob:hunter2 --password hunter2 h", "curl -u bob:*** --password *** h"),
+                  ("DB_PASS=hunter2 aws configure set aws_secret_access_key AbC123", "DB_PASS=*** aws configure set aws_secret_access_key ***"),
+                  ("PGPASSWORD=hunter2 psql -h db", "PGPASSWORD=*** psql -h db"),
+                  ("TOKENIZER=bert MONKEY=banana python3 t.py", "TOKENIZER=bert MONKEY=banana python3 t.py"),
+                  ("mkdir -p dir && ssh -p 22 host", "mkdir -p dir && ssh -p 22 host")):
+    code, out, err, r = call(dict(base, tool_input={"command": cmd}))
+    check(r.get("target") == want and "hunter2" not in json.dumps(r) and "AbC123" not in json.dumps(r),
+          "target redacted: " + want)
 sys.exit(1 if bad else 0)
 PY
 

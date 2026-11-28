@@ -16,11 +16,13 @@ M.defaults = {
   box_w = 26,                -- 箱の内側の幅（文字数）
   col_gap = 7,               -- 箱と箱の横のすき間
   mode = "auto",             -- "box" | "tree" | "auto"（入らなければ木表示）
+  direction = "down",        -- "down" | "right" | "auto"。箱の図の流れの向き（DESIGN-v0.2-vertical §5.1・付録 F。既定は縦）
   poll_ms = 1500,            -- ファイルの変化を見に行く間隔
   debounce_ms = 200,         -- 変化が続いたとき、まとめて描き直すまでの待ち時間
   switch_delay_ms = 15000,   -- 見ている流れが全部終わってから、次の流れへ切り替えるまでの間（終わった様子を見届けるため）
   -- 詳細画面：作業の経過の表示件数／1 件の文字数／報告の原文の上限／親の直前の発言の上限
-  detail = { progress_max = 40, note_chars = 120, report_chars = 4000, lead_chars = 400 },
+  -- controls_max：詳細画面の「■ Controls」に出す通過以外の件数（DESIGN-v0.2-controls §6.2）
+  detail = { progress_max = 40, note_chars = 120, report_chars = 4000, lead_chars = 400, controls_max = 8 },
   -- notes_first_bytes：作業の経過を初めて読むとき、transcript の末尾からこれだけ読む（親は 10MB を超えることがあるため）
   -- notes_max：作業の経過を覚えておく件数（古いものから捨てる）
   transcript = { max_chars = 2000, max_bytes = 5e6, notes_first_bytes = 1e6, notes_max = 400 },
@@ -87,15 +89,86 @@ M.defaults = {
     release_on_exit = false, -- true: Neovim を閉じるとき、この run の止まれを全部解く（false: 自動再開に任せる）
     notify = true,           -- 止まった・再開した・通ったの通知
   },
+  -- 制御の見える化：検査 hook・権限・agentmap 自身が通した／跳ね返した記録（DESIGN-v0.2-controls §9）。
+  -- false を渡すと { enabled = false }
+  controls = {
+    enabled = true,          -- false: 印・節・一覧を出さない。transcript からも読まない（hook が書く記録は溜まる）
+    transcript = true,       -- 権限の拒否と、包んでいない hook の結果を transcript から読む
+    marks = { pass = "✓", block = "✗", unknown = "?", live = "…" }, -- 表示幅 1〜2 の文字列だけ（違えば既定）
+    notify = "bounce",       -- "bounce" | "all" | false
+    keep = 500,              -- run ごとに state に持つ明細の数（50〜5000。数は捨てない）
+  },
+  -- 古い run の記録の削除（DESIGN-v0.2-controls §14.3 の W4）。days = nil（既定）なら自動では消さない
+  retention = { days = nil, keep_runs = 20 },
+  -- 配色（DESIGN-v0.2-controls 付録 F）。theme: "default" | "neon"。
+  -- colors: 役割の名前 → "#rrggbb" か nvim_set_hl に渡す表。書いた役割だけ上書き（:AgentMapColors で見本）
+  theme = "default",
+  colors = {},
 }
 
+local DIRECTIONS = { down = true, right = true, auto = true }
 local STEER_MODES = { stop = true, deny = true, context = true }
 local STEER_RELAY = { menu = true, never = true, always = true }
 local STEER_HANDBACK = { relay = true, deny = true }
 local at_stop_given = false -- setup() の steer に at_stop があったか（0.1.2 で廃止。health 13 行目）
 
 -- setup({ progress = false }) / { progress = true } を表に直す（animation / steer / pause も同じ）
-local SWITCHABLE = { "progress", "animation", "steer", "pause" }
+local SWITCHABLE = { "progress", "animation", "steer", "pause", "controls" }
+local CONTROL_MARKS = { "pass", "block", "unknown", "live" }
+local CONTROL_NOTIFY = { bounce = true, all = true }
+
+local theme_warned = {} -- 同じ知らせは 1 回だけ（setup を何度呼んでも）
+local function theme_warn(key, vars)
+  local ok, i18n = pcall(require, "agentmap.i18n")
+  local msg = ok and i18n.t(key, vars) or key
+  if theme_warned[msg] then return end
+  theme_warned[msg] = true
+  vim.notify("AgentMap: " .. msg, vim.log.levels.WARN)
+end
+
+local function check_theme(out)
+  local ok, theme = pcall(require, "agentmap.theme")
+  if not ok then
+    out.theme, out.colors = nil, nil
+    return
+  end
+  if out.theme ~= nil and not theme.is_theme(out.theme) then
+    theme_warn("theme.unknown_theme", { name = tostring(out.theme), list = table.concat(vim.tbl_keys(theme.THEMES), ", ") })
+    out.theme = nil
+  end
+  if out.colors == nil then return end
+  if type(out.colors) ~= "table" then
+    theme_warn("theme.colors_not_table", { got = type(out.colors) })
+    out.colors = nil
+    return
+  end
+  for k, v in pairs(out.colors) do
+    if not theme.is_role(k) then
+      theme_warn("theme.unknown_role", { name = tostring(k), list = table.concat(theme.role_names(), ", ") })
+      out.colors[k] = nil
+    elseif type(v) == "string" then
+      local hex = theme.parse_color(v)
+      if hex then
+        out.colors[k] = hex
+      else
+        theme_warn("theme.bad_color", { role = k, value = v })
+        out.colors[k] = nil
+      end
+    elseif type(v) == "table" then
+      for _, key in ipairs({ "fg", "bg", "sp" }) do
+        if type(v[key]) == "string" and not theme.parse_color(v[key]) then
+          theme_warn("theme.bad_color", { role = k, value = v[key] })
+          out.colors[k] = nil
+          break
+        end
+      end
+    else
+      theme_warn("theme.bad_color", { role = k, value = vim.inspect(v) })
+      out.colors[k] = nil
+    end
+  end
+end
+
 local function normalize(opts)
   local out = vim.deepcopy(opts)
   for _, k in ipairs(SWITCHABLE) do
@@ -105,6 +178,8 @@ local function normalize(opts)
       out[k] = { enabled = true }
     end
   end
+  -- 図の向き（DESIGN-v0.2-vertical §5.1）: 知らない値は捨てて既定に戻す（知らせは出さない）
+  if out.direction ~= nil and not DIRECTIONS[out.direction] then out.direction = nil end
   -- 修正指示（DESIGN-v0.1.2-steer2 §9.1）: at_stop は廃止（覚えておいて health で知らせる）、
   -- no_terminal = "hook" は "stop" の別名、知らない mode / relay は既定に戻す
   if type(out.steer) == "table" then
@@ -131,6 +206,31 @@ local function normalize(opts)
       out.pause.auto_resume_s = math.max(5, math.min(86400, math.floor(n)))
     end
   end
+  -- 制御（DESIGN-v0.2-controls §9）: keep は 50〜5000 の整数、marks は表示幅 1〜2 の文字列だけ、
+  -- notify は "bounce" / "all" / false。違う値は捨てて既定に戻す
+  if type(out.controls) == "table" then
+    local c = out.controls
+    if c.keep ~= nil then
+      local n = tonumber(c.keep)
+      c.keep = n and math.max(50, math.min(5000, math.floor(n))) or nil
+    end
+    if c.marks ~= nil then
+      if type(c.marks) ~= "table" then
+        c.marks = nil
+      else
+        for k, v in pairs(c.marks) do
+          local w = type(v) == "string" and vim.fn.strdisplaywidth(v) or 0
+          if not vim.tbl_contains(CONTROL_MARKS, k) or w < 1 or w > 2 then c.marks[k] = nil end
+        end
+      end
+    end
+    if c.notify ~= nil and c.notify ~= false and not CONTROL_NOTIFY[c.notify] then c.notify = nil end
+  end
+  -- 配色（付録 F）: 知らない theme・役割・読めない色は 1 回だけ知らせて捨てる。
+  -- theme.lua は書いた人のときだけ読む（起動に何も足さない）
+  if (out.theme ~= nil and out.theme ~= "default") or (out.colors ~= nil and not vim.deep_equal(out.colors, {})) then
+    check_theme(out)
+  end
   return out
 end
 
@@ -148,7 +248,7 @@ local function env(name)
 end
 
 --- Apply user options over the defaults. May be called any number of times;
---- each call starts again from the defaults. `progress`, `animation`, `steer` and `pause` also accept
+--- each call starts again from the defaults. `progress`, `animation`, `steer`, `pause` and `controls` also accept
 --- false / true, normalized to { enabled = false } / { enabled = true }.
 ---@param opts? table see M.defaults
 ---@return table the effective configuration

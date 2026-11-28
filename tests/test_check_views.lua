@@ -717,4 +717,109 @@ t.run("v0.1.2 detail: sub-agents that report through SubagentHandback", function
   require("agentmap.i18n").setup("en")
 end)
 
+-- ------------------------------------------------------------
+-- 制御（DESIGN-v0.2-controls §6.2・§11.1 W2）：詳細の「■ Controls」
+--   s.controls / s.control_counts を直に書く。数えるのは state.lua の問い合わせ（W1b）
+-- ------------------------------------------------------------
+t.run("詳細の ■ Controls", function()
+  local stm = require("agentmap.state")
+  if type(stm.control_summary) ~= "function" then
+    t.ok(false, "state.control_summary が無い（W1b の実装が要る）")
+    return
+  end
+  local NOWc = 1790600000
+  local function isoc(sec) return os.date("!%Y-%m-%dT%H:%M:%S.000Z", sec) end
+  local function cs()
+    local x = fixture()
+    x.pauses, x.pause_order, x.steers, x.steer_order = {}, {}, {}, {}
+    for _, a in pairs(x.agents) do a.pauses, a.pause, a.steers = nil, nil, nil end
+    x.controls, x.control_order, x.control_counts, x.control_gone, x.ctl_rev = {}, {}, {}, {}, 0
+    return x
+  end
+  local function add(x, c)
+    x.controls[c.id] = c
+    x.control_order[#x.control_order + 1] = c.id
+    x.ctl_rev = x.ctl_rev + 1
+  end
+  local x = cs()
+  x.control_counts["a1\0protect-folders\0none"] = { agent_id = "a1", name = "protect-folders", prompt_id = "none",
+    p = 12, b = 2, a = 0, e = 0, t = 0, u = 0, n = 14, lines = 2, ms_sum = 36, ms_max = 5, ms_pass = 24 }
+  x.control_counts["a1\0run-tests\0none"] = { agent_id = "a1", name = "run-tests", prompt_id = "none",
+    p = 0, b = 0, a = 0, e = 0, t = 1, u = 0, n = 1, lines = 1, ms_sum = 30012, ms_max = 30012 }
+  add(x, { id = "w:pf-1", kind = "hook", wrapped = true, name = "protect-folders", agent_id = "a1", hook_event = "PreToolUse",
+    tool_name = "Bash", target = "rm -rf ./build/cache", verdict = "block", via = "json_deny",
+    reason = "protect-folders: rm -rf ./build/cache would delete inside the protected folder build/", ts = isoc(NOWc - 300) })
+  add(x, { id = "p:toolu_02", kind = "permission", by = "auto_mode", verdict = "deny", agent_id = "a1", tool_name = "Bash",
+    target = "python3 -m http.server 8000 --bind 0.0.0.0", reason = "[Expose Local Services]", ts = isoc(NOWc - 200) })
+  add(x, { id = "w:rt-1", kind = "hook", wrapped = true, name = "run-tests", agent_id = "a1", hook_event = "Stop",
+    verdict = "aborted", via = "signal", signal = 15, ms = 30012, ts = isoc(NOWc - 100) })
+  local d = detail.build(x, x.agents.a1, { width = 120, now = NOWc })
+  local hrow, hl = row_of(d, "■ Controls")
+  t.ok(hl and hl:find("■ Controls   ✓ 12 passed · ✗ 3 bounced · ? 1 no verdict", 1, true) and hl:find("c: all$"),
+    "見出し：集計と c: all（実際: " .. tostring(hl) .. "）")
+  local prow = row_of(d, "■ Pauses")
+  local crow = row_of(d, "■ Child agents")
+  t.ok(hrow and crow and hrow < crow and (not prow or prow < hrow), "■ Pauses の後ろ・■ Child agents の前")
+  local r1, l1 = row_of(d, "  ? ")
+  t.ok(l1 and l1:find("^  %? %d%d:%d%d:%d%d  hook run%-tests"), "新しい順：時間切れが先頭（実際: " .. tostring(l1) .. "）")
+  t.eq(d.lines[r1 + 1], "      why: timed out after 30.0 s — Claude Code went on without this check", "時間切れの why")
+  local _, l2 = row_of(d, "  ✗ ")
+  t.ok(l2 and l2:find("permission (auto mode)", 1, true) and l2:find("python3 -m http.server", 1, true), "権限の行")
+  has(d, "      why: [Expose Local Services]", "権限の why")
+  -- 平均は通過の回だけ（ms_pass 24 / 12 = 2。全部の回の平均 36 / 14 ≒ 3 ではない）
+  has(d, "  ✓ passes: protect-folders 12 (avg 2 ms)", "通過のまとめ（名前・数・通過の回だけの平均）")
+  has(d, "c controls", "footer に c controls")
+  for _, l in ipairs(d.lines) do t.ok(not l:find("%s$") or l == "", "行末に空白が無い: [" .. l .. "]") end
+  -- 理由なし
+  add(x, { id = "h:toolu_9", kind = "hook", wrapped = false, agent_id = "a1", hook_event = "PreToolUse", tool_name = "Bash",
+    cmd = "/home/user/bin/silent.sh", verdict = "block", via = "transcript", ts = isoc(NOWc - 50) })
+  local dn = detail.build(x, x.agents.a1, { width = 120, now = NOWc })
+  has(dn, "      why: (the hook gave no reason)", "理由を書かない検査はそうと分かる")
+  -- 8 件まで、残りは … n more
+  for i = 1, 10 do
+    add(x, { id = "p:toolu_m" .. i, kind = "permission", by = "rule", verdict = "deny", agent_id = "a1", tool_name = "Bash",
+      target = "rm f" .. i, reason = "denied " .. i, ts = isoc(NOWc - 40 + i) })
+  end
+  local dm = detail.build(x, x.agents.a1, { width = 120, now = NOWc })
+  local n = 0
+  for _, l in ipairs(dm.lines) do if l:find("^      why: ") then n = n + 1 end end
+  t.eq(n, 8, "通過以外は detail.controls_max（8）件まで")
+  has(dm, "  … 6 more (c: all)", "残りの数（14 − 8）")
+  has(dm, "denied 10", "一番新しいものが出る")
+  require("agentmap.config").setup({ detail = { controls_max = 2 } })
+  local d2 = detail.build(x, x.agents.a1, { width = 120, now = NOWc })
+  has(d2, "  … 12 more (c: all)", "controls_max = 2")
+  require("agentmap.config").setup({})
+  -- 0 件の箱には節なし
+  local x0 = cs()
+  local d0 = detail.build(x0, x0.agents.a1, { width = 120, now = NOWc })
+  hasnt(d0, "■ Controls", "0 件なら節なし")
+  hasnt(d0, "No controls recorded", "子の箱には案内なし")
+  -- ROOT：包み越しの hook が 1 つも無く 0 件なら 1 行の案内。登録があれば出さない
+  local dr0 = detail.build(x0, x0.agents.ROOT, { width = 120, now = NOWc, wrapped_hooks = 0 })
+  has(dr0, "No controls recorded. Wrap a check hook to see it here: :AgentMapWrap", "ROOT の案内")
+  hasnt(dr0, "■ Controls", "案内だけで節は無い")
+  local dr1 = detail.build(x0, x0.agents.ROOT, { width = 120, now = NOWc, wrapped_hooks = 1 })
+  hasnt(dr1, "No controls recorded", "包み越しの hook があれば案内なし")
+  local hooks = require("agentmap.hooks")
+  local saved = hooks.foreign_hooks
+  hooks.foreign_hooks = function() return { { event = "Stop", wrapped = true, name = "run-tests", command = "x" } } end
+  hasnt(detail.build(x0, x0.agents.ROOT, { width = 120, now = NOWc }), "No controls recorded", "foreign_hooks に包みあり → 案内なし")
+  hooks.foreign_hooks = function() return { { event = "Stop", wrapped = false, command = "x" } } end
+  has(detail.build(x0, x0.agents.ROOT, { width = 120, now = NOWc }), "No controls recorded", "包みなしだけ → 案内")
+  hooks.foreign_hooks = saved
+  -- controls = false
+  require("agentmap.config").setup({ controls = false })
+  hasnt(detail.build(x, x.agents.a1, { width = 120, now = NOWc }), "■ Controls", "controls = false なら節なし")
+  hasnt(detail.build(x0, x0.agents.ROOT, { width = 120, now = NOWc, wrapped_hooks = 0 }), "No controls recorded", "controls = false なら案内もなし")
+  require("agentmap.config").setup({})
+  -- 日本語
+  require("agentmap.i18n").setup("ja")
+  local dj = detail.build(x, x.agents.a1, { width = 120, now = NOWc })
+  has(dj, "■ 制御   ✓ 通過 12 · ✗ 跳ね返し", "ja の見出し")
+  has(dj, "理由: denied 10", "ja の理由")
+  has(dj, "c 制御", "ja の footer")
+  require("agentmap.i18n").setup("en")
+end)
+
 t.done()

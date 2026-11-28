@@ -5,6 +5,7 @@
 --   言語に依らない部分（"| hooks |"、判定と理由）だけを見る。
 local t = require("t")
 local mc = require("mermaid_check")
+require("agentmap.config").setup({ direction = "right" }) -- 横向きの図と flowchart LR を前提にした試験（DESIGN-v0.2-vertical 付録 F の 2）
 
 local notes = {}
 vim.notify = function(msg, lvl) notes[#notes + 1] = { msg = tostring(msg), lvl = lvl } end

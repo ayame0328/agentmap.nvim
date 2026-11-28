@@ -61,6 +61,9 @@ local function check_markdown(md, label)
   t.ok(not unclosed, label .. ": mermaid の囲みが閉じている")
   local fences = select(2, md:gsub("\n```", ""))
   t.eq(fences % 2, 0, label .. ": ``` の数が偶数（囲みが釣り合っている）")
+  -- 既定の direction は "down" なので 1 行目は flowchart TD（DESIGN-v0.2-vertical 付録 F の 4）。
+  -- mermaid_check は flowchart LR と TD のどちらも認めるので、TD のまま渡す
+  t.matches(blocks[1] or "", "^flowchart TD\n", label .. ": 既定の向きは上から下（flowchart TD）")
   local errs, declared = mc.check(blocks[1] or "")
   t.eq(errs, {}, label .. ": Mermaid の形が正しい")
   return blocks[1] or "", declared
@@ -385,7 +388,7 @@ t.matches(html, "^<!doctype html>", "HTML になっている")
 t.matches(html, "<title>AgentMap run record c0ffee01</title>", "題名が入っている")
 t.matches(html, '<h2 id="sec%-%d+">Agents</h2>', "見出しが入っている")
 t.ok(html:find("AgentMap \"設計\" [確認] &lt;テスト&gt;", 1, true) ~= nil, "本文の < > は置き換える")
-t.matches(html, '<pre class="mermaid">flowchart LR\n', "Mermaid は元の文のまま残す")
+t.matches(html, '<pre class="mermaid">flowchart TD\n', "Mermaid は元の文のまま残す（既定の向きは TD）")
 t.ok(html:find("n_a1 %-%-&gt; n_a2") ~= nil, "Mermaid の矢印の > は置き換える")
 t.matches(html, "prefers%-color%-scheme: dark", "暗い配色にも対応")
 t.matches(html, '<nav class="toc">', "目次がある")
@@ -465,9 +468,120 @@ t.matches(mdj, 'subgraph s_ROOT_1%["段1"%]', "日本語: Mermaid の 段1")
 t.matches(mdj, "\n├─ 段1\n", "日本語: 文字の木の 段1")
 t.matches(mdj, "#1 開始 %d%d:%d%d → 完了 %d%d:%d%d → 提出 %d%d:%d%d → RETRY（user）「根拠が無い」 → 再実行 %[3%]", "日本語: レビュー履歴")
 t.matches(mdj, "| 記録元 | hooks |", "日本語: 記録元")
+t.matches(mc.blocks(mdj)[1] or "", "^flowchart TD\n", "日本語でも既定の向きは TD")
 t.eq(mc.check(mc.blocks(mdj)[1] or ""), {}, "日本語でも Mermaid の形が正しい")
 t.matches(require("agentmap.md").to_html(mdj), '<html lang="ja">', "日本語: HTML の lang")
 require("agentmap.i18n").setup("en")
+
+-- 制御（DESIGN-v0.2-controls §6.6・§11.1 W2）：概要の 1 行、## Pauses の後ろの ## Controls、各 Agent の 1 行
+t.run("## Controls", function()
+  local stm = require("agentmap.state")
+  if type(stm.control_totals) ~= "function" then
+    t.ok(false, "state.control_totals が無い（W1b の実装が要る）")
+    return
+  end
+  local function hasp(md, str, msg) t.ok(md:find(str, 1, true) ~= nil, msg .. "（" .. str:gsub("\n", "⏎") .. "）") end
+  local function ctl_state()
+    local x = hand_state()
+    x.controls, x.control_order, x.control_counts, x.control_gone, x.ctl_rev = {}, {}, {}, {}, 1
+    x.control_counts["a1\0protect-folders\0none"] = { agent_id = "a1", name = "protect-folders", prompt_id = "none",
+      p = 12, b = 2, a = 0, e = 0, t = 0, u = 0, n = 14, lines = 2, ms_sum = 42, ms_max = 5 }
+    x.control_counts["ROOT\0run-tests\0none"] = { agent_id = "ROOT", name = "run-tests", prompt_id = "none",
+      p = 3, b = 0, a = 0, e = 0, t = 1, u = 0, n = 4, lines = 1, ms_sum = 33012, ms_max = 30012 }
+    local items = {
+      { id = "w:pf-1", kind = "hook", wrapped = true, name = "protect-folders", agent_id = "a1", hook_event = "PreToolUse",
+        tool_name = "Bash", target = "rm -rf ./build/cache", verdict = "block", via = "json_deny",
+        reason = "protect-folders: would delete | inside build/", ts = "2026-09-28T04:30:00.000Z" },
+      { id = "p:toolu_02", kind = "permission", by = "auto_mode", verdict = "deny", agent_id = "a1", tool_name = "Bash",
+        target = "python3 -m http.server 8000", reason = "[Expose Local Services]", ts = "2026-09-28T04:31:00.000Z" },
+      { id = "w:rt-1", kind = "hook", wrapped = true, name = "run-tests", agent_id = "ROOT", hook_event = "Stop",
+        verdict = "aborted", via = "signal", signal = 15, ms = 30012, ts = "2026-09-28T04:29:00.000Z" },
+      { id = "w:pf-0", kind = "hook", wrapped = true, name = "protect-folders", agent_id = "a1", hook_event = "PreToolUse",
+        tool_name = "Bash", target = "ls", verdict = "pass", via = "exit0", ts = "2026-09-28T04:28:00.000Z" },
+    }
+    for _, c in ipairs(items) do
+      x.controls[c.id] = c
+      x.control_order[#x.control_order + 1] = c.id
+    end
+    return x
+  end
+  local mdc = export.to_markdown(ctl_state(), { source = "hooks" })
+  check_markdown(mdc, "制御")
+  hasp(mdc, "\n| Controls | ✓ 15 passed · ✗ 3 bounced · ? 1 no verdict |\n", "概要の行")
+  t.ok(mdc:find("\n| Pauses | [^\n]*|\n| Controls |") ~= nil, "概要の行は Pauses の次\n" .. (mdc:match("| Item.-\n\n") or ""))
+  t.ok(mdc:find("\n## Pauses\n", 1, true) < (mdc:find("\n## Controls\n\n✓ 15 passed · ✗ 3 bounced · ? 1 no verdict\n", 1, true) or 0), "## Controls は ## Pauses の後ろ")
+  hasp(mdc, "\n| Control | Wrapped | ✓ | ✗ | ? | Avg | Max |\n|---|---|---|---|---|---|---|\n", "制御ごとの表の見出し")
+  hasp(mdc, "\n| hook protect-folders | yes | 12 | 2 | 0 | 3 ms | 5 ms |\n", "包み越しの行")
+  hasp(mdc, "\n| permission (auto mode) | - | 0 | 1 | 0 | - | - |\n", "権限の行（包みの欄は -）")
+  hasp(mdc, "\n| hook run-tests | yes | 3 | 0 | 1 | 8.3 s | 30.0 s |\n", "時間切れのある検査（平均・最大）")
+  hasp(mdc, "\n| Time | Agent | Control | Looked at | Verdict | Why |\n", "明細の表の見出し")
+  -- 通過以外の全件を時刻順。通過は数だけ（行に出さない）
+  local p_rt = mdc:find("| ROOT | hook run-tests | Stop | ? aborted | timed out after 30.0 s — Claude Code went on without this check |", 1, true)
+  local p_pf = mdc:find("| hook protect-folders | Bash rm -rf ./build/cache | ✗ block | protect-folders: would delete \\| inside build/ |", 1, true)
+  local p_au = mdc:find("| permission (auto mode) | Bash python3 -m http.server 8000 | ✗ deny | [Expose Local Services] |", 1, true)
+  t.ok(p_rt and p_pf and p_au and p_rt < p_pf and p_pf < p_au, "明細は時刻順（| は \\| に）\n" .. mdc:match("## Controls.-\n## ") )
+  t.ok(not mdc:find("| ✓ pass |", 1, true), "通過は明細に出さない")
+  -- 各 Agent の節に 1 行
+  hasp(mdc, "\n> Controls: ✓ 12 · ✗ 3\n", "a1 の節の 1 行（0 の組は出さない）")
+  hasp(mdc, "\n> Controls: ✓ 3 · ? 1\n", "ROOT の節の 1 行")
+  -- 捨てた分・止めた分
+  local xd = ctl_state()
+  xd.controls_dropped, xd.controls_truncated = 4, true
+  local mdd = export.to_markdown(xd, { source = "hooks" })
+  t.matches(mdd, "\n%(4 older events were dropped; the counts above include them%)\n", "捨てた分の 1 行")
+  t.matches(mdd, "\n%(reading from the transcript stopped at 500 events for this run%)\n", "止めた分の 1 行")
+  -- 0 件：概要の行なし・節は「記録なし」・Mermaid は変わらない
+  local x0 = hand_state()
+  x0.controls, x0.control_order, x0.control_counts = {}, {}, {}
+  local md0c = export.to_markdown(x0, { source = "hooks" })
+  t.ok(not md0c:find("| Controls |", 1, true), "0 件なら概要の行なし")
+  t.matches(md0c, "\n## Controls\n\nNo controls recorded%.\n", "0 件の文")
+  t.ok(not md0c:find("> Controls:", 1, true), "0 件なら Agent の節にも出さない")
+  t.eq(mc.blocks(mdc)[1], mc.blocks(md0c)[1], "Mermaid の図は制御で変わらない")
+  -- controls = false
+  require("agentmap.config").setup({ controls = false })
+  local mdf = export.to_markdown(ctl_state(), { source = "hooks" })
+  t.ok(not mdf:find("| Controls |", 1, true) and not mdf:find("> Controls:", 1, true), "controls = false なら概要と節の行なし")
+  require("agentmap.config").setup({})
+  -- 日本語
+  require("agentmap.i18n").setup("ja")
+  local mdj2 = export.to_markdown(ctl_state(), { source = "hooks" })
+  t.matches(mdj2, "\n## 制御\n", "日本語: 見出し")
+  hasp(mdj2, "\n| 制御 | ✓ 通過 15 · ✗ 跳ね返し 3 · ? 判定なし 1 |\n", "日本語: 概要の行")
+  hasp(mdj2, "\n> 制御: ✓ 12 · ✗ 3\n", "日本語: Agent の節")
+  require("agentmap.i18n").setup("en")
+end)
+
+-- 7. Mermaid の向きは設定の direction に合わせる（DESIGN-v0.2-vertical §6・§9.3・付録 F の 4）
+--    "down"（既定）→ flowchart TD、"right" と "auto" → 0.1 までと同じ flowchart LR。変わるのは 1 行目だけ
+do
+  local config = require("agentmap.config")
+  local function mer_with(opts)
+    config.setup(opts)
+    return mc.blocks(export.to_markdown(hand_state(), { source = "hooks" }))[1] or ""
+  end
+  local function rest(src) return (src:gsub("^[^\n]*\n", "", 1)) end
+  local m_def, m_down = mer_with({}), mer_with({ direction = "down" })
+  local m_right, m_auto = mer_with({ direction = "right" }), mer_with({ direction = "auto" })
+  local m_bad = mer_with({ direction = "up" })
+  t.matches(m_def, "^flowchart TD\n", "既定は flowchart TD")
+  t.eq(m_down, m_def, "direction = \"down\" は既定と同じ")
+  t.matches(m_right, "^flowchart LR\n", "direction = \"right\" は flowchart LR")
+  t.eq(m_auto, m_right, "direction = \"auto\" は \"right\" と 1 字も同じ（flowchart LR）")
+  t.eq(rest(m_down), rest(m_right), "TD と LR で違うのは 1 行目だけ")
+  t.ok(rest(m_right) ~= "", "2 行目から後ろがある")
+  t.eq((mc.check(m_right)), {}, "LR の図は mermaid_check をそのまま通る")
+  t.matches(m_bad, "^flowchart TD\n", "知らない値は捨てて既定（TD）")
+  -- 図の上の V（view.direction）は書き出しを変えない
+  local ok_ui, ui = pcall(require, "agentmap.ui")
+  if ok_ui and type(ui) == "table" and type(ui.view) == "table" then
+    local keep = ui.view.direction
+    ui.view.direction = "right"
+    t.eq(mer_with({}), m_def, "図の上で横向きにしても、既定の設定なら書き出しは TD のまま")
+    ui.view.direction = keep
+  end
+  config.setup({})
+end
 
 vim.fn.delete(dir, "rf")
 t.done()

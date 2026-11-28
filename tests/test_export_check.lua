@@ -3,6 +3,7 @@
 --   state は fixtures/state_check.lua（SV=8 の形）。reducer（state.lua）を通さず書き出しだけを確かめる。
 local t = require("t")
 local mc = require("mermaid_check")
+require("agentmap.config").setup({ direction = "right" }) -- 横向きの図と flowchart LR を前提にした試験（DESIGN-v0.2-vertical 付録 F の 2）
 local export = require("agentmap.export")
 
 vim.notify = function() end

@@ -3,6 +3,89 @@
 All notable changes are listed here. Records written by older versions stay readable: when the
 state cache version changes, the cache is rebuilt from `hooks.jsonl` on the next open.
 
+## [0.2.0] - 2026-11-28
+
+### Added
+
+- Controls: what let an agent's action (or its finishing) through, bounced it or held it, and why.
+  Two sources are counted: your check hooks run through the new wrapper `bin/agentmap-wrap`
+  (Python 3.7 or later), and permission denials (auto mode's classifier, your No in the permission
+  dialog, `permissions.deny`). Unwrapped hooks show up when they block, fail or time out (read from
+  the transcript). Your own gate, pauses and steering instructions are listed in a group of their
+  own and never counted as `✓` `✗` `?`: not on the box edge, in the header total, in notices or in
+  the export's counts, and they do not make the legend appear. A run where you only paused, used the gate or sent instructions is
+  drawn as in 0.1.2.
+- Marks on the bottom edge of each agent box: `✓` passed, `✗` bounced, `?` no verdict (the check
+  failed, timed out or asked; Claude Code then goes on without it), `…` a wrapped check still
+  running (a wrapped check that has run for more than 1 second). The box keeps its size and place,
+  and a map without controls is drawn exactly as before. The run's total is in the header, the
+  legend explains the marks (`controls: ✓ passed  ✗ bounced  ? no verdict │ ? keys …`, so the two
+  `?` are not confused), and the tree view shows them too.
+- `c` (in the map and in side views) lists the controls of a box; `C` shows the whole run (where
+  agents were bounced, counts per check, the hooks in your Claude Code settings, wrapped or not).
+  In a list, `Enter` opens one control (when, which check, what it looked at, verdict, reason,
+  what happened next) and `f` cycles the filter (all / bounced / no verdict / your gates, pauses
+  and instructions). For an instruction, "what happened next" follows how it was delivered (at the
+  agent's end, before a tool call, through the main agent, typed into its terminal) and does not
+  guess when the records do not say. The detail view has a Controls section and exports a
+  `## Controls` section, both with your own actions apart. `:AgentMapControls [n|id|run]`.
+- `:AgentMapWrap [name] {command}` prints a check hook's command wrapped for the record, and the hook
+  entry, and puts it in the `+` register. AgentMap does not write settings.json. The wrapper returns
+  the hook's output and exit code byte for byte and adds a few tens of milliseconds per call; without the wrapper
+  or Python the command runs the hook directly.
+- Two example check hooks in `examples/hooks/` (not registered): `protect-folders.py` and
+  `finish-needs-report.py`. Their header says what they stop and what they cannot catch, and how
+  they fail: by default a failure lets Claude Code go on without the check (exit 1, shown as `?`);
+  exit 2 makes it stop instead.
+- Notices when a box is bounced (`controls.notify = "bounce"`, at most one every 5 seconds;
+  `"all"` also for no verdict; `false` off).
+- `:checkhealth agentmap`: the wrapper, a self-test that runs it once, wrapped and unwrapped hooks,
+  the `PermissionDenied` hook and `controls.transcript`, and a warning when a hook command runs a
+  script file that does not exist.
+- `controls` settings: `enabled`, `transcript`, `marks`, `notify`, `keep`; `detail.controls_max`.
+- `:AgentMapPrune[!] [days]` removes old runs after showing the count and size and asking; it keeps
+  the newest `retention.keep_runs` (20) runs per project, the run on screen, runs with a pause file
+  and runs still being written. `retention.days` removes them automatically once a day (off by
+  default). A folder without an AgentMap record (`hooks.jsonl` or `events.jsonl`) is skipped, never
+  removed.
+- Colors: `theme = "neon"` (dark backgrounds) and `colors` per role (13 roles); `:AgentMapColors`
+  shows them. With the defaults nothing changes.
+- Top-to-bottom map: the parent above, its children side by side below. Children that do not fit
+  across the window wrap onto more rows, joined by a line down the left side. Boxes keep their size,
+  content and edge marks, and the light runs along the new lines. `direction = "down" | "right" |
+  "auto"` picks the flow, `V` switches it on the map, and a top-to-bottom map starts the legend with
+  `V flow (down)`. Exports follow `direction` (`flowchart TD` for `"down"`).
+
+### Changed
+
+- The map flows top to bottom by default. Set `direction = "right"` for the left-to-right map of
+  0.1.2, or `direction = "auto"` to use left to right when it fits the window and top to bottom
+  otherwise. `V` switches on the map. The exported Mermaid diagram starts with `flowchart TD` by
+  default and with `flowchart LR` for `"right"` and `"auto"`.
+- Whether the map fits is measured on the map's own window. With `open = "tab"` it used to be the
+  whole screen width, so a map sharing its tab with a terminal was laid out as if it had the full
+  width. A tab holding only the map and the detail window still counts both widths, so opening the
+  detail does not rearrange the map. Moving a window border lays the map out again right away
+  (`WinResized`). With other windows in the tab, the detail keeps the map's window at least one box
+  column wide, and closing it restores the map's window width; switching back to top to bottom
+  scrolls the map back to its left edge when it fits.
+- The recorder also records `PermissionDenied` (auto mode denials; asynchronous, answers nothing).
+  It is optional: with the 0.1.2 registration everything keeps working, and `:AgentMapInstallHooks`
+  adds it. `hooks.status()` leaves optional hooks out of "installed" / "outdated".
+- State cache 13 (rebuilt once on the next open).
+- Secret redaction catches more shapes: `--password` / `--token` style options, `user:pass@` in URLs,
+  `-u user:pass`, `mysql -pVALUE`. It is still pattern-based; see Privacy in the README.
+
+### Notes
+
+- Claude Code 2.1.332 facts behind the design: a `PreToolUse` hook that blocks (exit 2, or JSON
+  `deny` / `block`) gets no later hook event; exit 1 and timeouts let the tool run without a sign
+  to the model; a wrapped hook looks the same to Claude Code except for the bracketed command in an
+  exit-2 message; check hooks run before permission rules; the transcript's `toolDenialKind`
+  (`user-rejected`, `automode-blocked`, `permission-rule`, …) tells the kinds of denial apart, and a
+  hook block is `permission-rule` with a `PreToolUse:<tool> hook error:` text. The
+  `PermissionDenied` payload was read from the binary; no real one has been captured yet.
+
 ## [0.1.2] - 2026-10-09
 
 ### Added

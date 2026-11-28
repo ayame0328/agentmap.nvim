@@ -7,6 +7,11 @@
 --   一時停止（DESIGN-v0.1.2-pause §5.2）：ROOT に再開済み 1 件（04:24:00 に止まり 04:24:20 に指示なしで再開 = 20 秒）。
 --     PAUSED の例は各試験が s.pauses に直接書く（[1] を止めると、[1] を RUNNING として数える既存の試験の値が変わるため）
 --   transcript_path はテスト側で差し替える（fixtures/transcript_small.jsonl）
+--   制御（DESIGN-v0.2-controls §4.6。SV 13）：[1] の分を _controls に置く。既定では state に入れない
+--     （入れると制御 0 件の図が変わり、既存の描画の試験の期待値が変わるため）。使う試験は
+--     `for k, v in pairs(s._controls) do s[k] = v end` で写す。中身：包み越しの protect-folders が
+--     通過 12・跳ね返し 2（.cnt の集計）と、その跳ね返しの最後の 1 件の明細、auto モードの分類器の拒否 1 件
+--     → control_summary(s, "a1") は ✓12 ✗3 ?0
 return {
   v = 1,
   run_id = "c0ffee01-0000-4000-8000-000000000001",
@@ -43,6 +48,39 @@ return {
     },
   },
   steer_order = { "a2-1790570000000", "a2-1790570100000" },
+  _controls = {
+    controls = {
+      ["w:protect-folders-1790568300000-4242"] = {
+        id = "w:protect-folders-1790568300000-4242", kind = "hook", wrapped = true, name = "protect-folders",
+        agent_id = "a1", prompt_id = "c0ffee02-0000-4000-8000-000000000002", hook_event = "PreToolUse",
+        tool_name = "Bash", tool_use_id = "toolu_small0101", target = "rm -rf ./build/cache",
+        cmd = "/home/user/.claude/hooks/protect-folders.py", verdict = "block", via = "json_deny",
+        reason = "protect-folders: rm -rf ./build/cache would delete inside the protected folder build/ (PROTECTED[2]). Nothing was deleted. If this deletion is needed, ask the user to run it.",
+        exit = 0, ms = 3, ts = "2026-09-28T04:25:00.000Z", sources = { wrap = true },
+      },
+      ["p:toolu_small0102"] = {
+        id = "p:toolu_small0102", kind = "permission", by = "auto_mode", agent_id = "a1",
+        prompt_id = "c0ffee02-0000-4000-8000-000000000002", tool_name = "Bash", tool_use_id = "toolu_small0102",
+        target = "python3 -m http.server 8000 --bind 0.0.0.0", verdict = "deny", reason = "[Expose Local Services]",
+        ts = "2026-09-28T04:26:00.000Z", sources = { hook = true, transcript = true },
+      },
+    },
+    control_order = { "w:protect-folders-1790568300000-4242", "p:toolu_small0102" },
+    control_tool = {
+      toolu_small0101 = { "w:protect-folders-1790568300000-4242" },
+      toolu_small0102 = { "p:toolu_small0102" },
+    },
+    control_counts = {
+      ["a1\0protect-folders\0c0ffee02-0000-4000-8000-000000000002"] = {
+        agent_id = "a1", name = "protect-folders", prompt_id = "c0ffee02-0000-4000-8000-000000000002",
+        p = 12, b = 2, a = 0, e = 0, t = 0, u = 0, n = 14, lines = 3, ms_sum = 42, ms_max = 5, ms_pass = 36,
+      },
+    },
+    control_gone = {},
+    ctl_seen = { ["p:toolu_small0102"] = true },
+    ctl_seen_n = 1,
+    ctl_rev = 3,
+  },
   last_seq = 20,
   agents = {
     ROOT = {

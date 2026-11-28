@@ -122,7 +122,7 @@ function H.model_short(m)
   return m
 end
 
-local DEFAULTS = { box_w = 26, box_h = 4, col_gap = 7, row_gap = 1, mode = "auto" }
+local DEFAULTS = { box_w = 26, box_h = 4, col_gap = 7, row_gap = 1, mode = "auto", direction = "down" }
 function H.config()
   local ok, c = pcall(require, "agentmap.config")
   local got = {}
@@ -159,12 +159,21 @@ function M.setup_highlights()
     fg = light and "#bc4c00" or "#f0883e",
     ctermfg = light and 166 or 208,
   })
+  -- 制御の印（DESIGN-v0.2-controls §6.1）。形が違うので色だけに頼らない
+  for name, to in pairs({
+    AgentMapCtlPass = "DiagnosticOk", AgentMapCtlBlock = "DiagnosticError",
+    AgentMapCtlUnknown = "DiagnosticWarn", AgentMapCtlLive = "AgentMapRunning",
+  }) do
+    pcall(vim.api.nvim_set_hl, 0, name, { default = true, link = to })
+  end
 end
 
 -- 色がまだ定義されていなければ定義する（init.lua の hl() から呼ばれる前に図を描いたときの保険）
 local function ensure_highlights()
-  local ok, got = pcall(vim.api.nvim_get_hl, 0, { name = "AgentMapPaused" })
-  if ok and type(got) == "table" and next(got) == nil then M.setup_highlights() end
+  for _, name in ipairs({ "AgentMapPaused", "AgentMapCtlPass" }) do
+    local ok, got = pcall(vim.api.nvim_get_hl, 0, { name = name })
+    if ok and type(got) == "table" and next(got) == nil then return M.setup_highlights() end
+  end
 end
 M._ensure_highlights = ensure_highlights
 
@@ -924,6 +933,154 @@ function M.steer_marks(state, a, now)
   return {}
 end
 
+-- ------------------------------------------------------------
+-- 制御の印（DESIGN-v0.2-controls §6.1）。数えるのは state.lua の問い合わせ（W1b）。
+--   関数がまだ無い・失敗したときは 0 件として扱う（＝今の図と同じ。§14.2）
+-- ------------------------------------------------------------
+M.CONTROL_HL = {
+  pass = "AgentMapCtlPass", block = "AgentMapCtlBlock", unknown = "AgentMapCtlUnknown", live = "AgentMapCtlLive",
+}
+M.CONTROL_CLASSES = { "pass", "block", "unknown", "live" } -- 縁に並べる順
+local CONTROL_MARK_DEFAULTS = { pass = "✓", block = "✗", unknown = "?", live = "…" }
+
+local function controls_cfg()
+  local c = H.config().controls
+  return type(c) == "table" and c or {}
+end
+
+--- True unless controls.enabled = false (then no marks, header totals, legend or detail section).
+function M.controls_enabled()
+  return controls_cfg().enabled ~= false
+end
+
+--- The mark of each class (controls.marks over the defaults): { pass, block, unknown, live }.
+function M.control_mark_chars()
+  local m = controls_cfg().marks
+  local out = {}
+  for k, v in pairs(CONTROL_MARK_DEFAULTS) do
+    local u = type(m) == "table" and m[k] or nil
+    local w = type(u) == "string" and H.dw(u) or 0
+    out[k] = (w >= 1 and w <= 2) and u or v
+  end
+  return out
+end
+
+local function empty_summary()
+  return { pass = 0, block = 0, unknown = 0, live = 0, total = 0, rows = {}, own = 0, own_rows = {} }
+end
+
+--- Mark and highlight of one of the user's own controls (gate / pause / instruction) in lists: never
+--- ✓ ✗ ?, never red or green. The pause mark (orange) for gates and pauses, the steering mark for instructions.
+function M.own_mark(c)
+  if type(c) == "table" and c.name == "steer" then return M.steer_mark(), "AgentMapWaiting" end
+  return M.pause_mark(), "AgentMapPaused"
+end
+
+local function call_state(name, ...)
+  local f = state_fn(name)
+  if not f then return nil end
+  local ok, r = pcall(f, ...)
+  if ok then return r end
+  return nil
+end
+
+--- state.control_summary(state, id), or an all-zero summary when it is missing or fails.
+function M.control_summary(state, id)
+  local r = type(state) == "table" and call_state("control_summary", state, id) or nil
+  if type(r) ~= "table" then return empty_summary() end
+  return r
+end
+
+--- state.control_totals(state), or an all-zero summary (boxes = {}) when it is missing or fails.
+function M.control_totals(state)
+  local r = type(state) == "table" and call_state("control_totals", state) or nil
+  if type(r) ~= "table" then
+    r = empty_summary()
+    r.boxes, r.own_boxes = {}, {}
+  end
+  return r
+end
+
+--- Count text for a mark: up to 999, then "999+".
+function M.control_count_text(n)
+  n = tonumber(n) or 0
+  if n > 999 then return "999+" end
+  return tostring(math.floor(n))
+end
+
+-- 縁に出すのは仕組みが自動で下した判定だけ（検査の hook・権限）。本人の操作（関門・一時停止・修正指示）は
+-- state.control_summary が own に分けて返し、pass〜live には入らない（2026-11-28 本人の決定）。
+-- 「実行中」は包み越しの hook だけ（一時停止・関門で待っている箱は札 [PAUSED] / [GATE] で分かる。V67）
+local function live_of(sum)
+  return math.max(0, tonumber(sum.live) or 0)
+end
+
+--- Per-class counts shown on a box edge: { pass, block, unknown, live }. Only what a check hook or a
+--- permission decided; the user's own gates / pauses / instructions are never counted here.
+function M.control_counts_of(state, id)
+  local sum = M.control_summary(state, id)
+  return {
+    pass = tonumber(sum.pass) or 0, block = tonumber(sum.block) or 0,
+    unknown = tonumber(sum.unknown) or 0, live = live_of(sum),
+  }
+end
+
+-- 組の並び（✓ ✗ ? …）から segs を作る。drop にある組は出さない
+local function marks_segs(counts, drop)
+  local mk = M.control_mark_chars()
+  local segs = {}
+  for _, k in ipairs(M.CONTROL_CLASSES) do
+    if (counts[k] or 0) > 0 and not drop[k] then
+      segs[#segs + 1] = { " " }
+      segs[#segs + 1] = { mk[k] .. M.control_count_text(counts[k]), M.CONTROL_HL[k] }
+    end
+  end
+  if #segs == 0 then return segs end
+  segs[#segs + 1] = { " " }
+  return segs
+end
+
+local function segs_width(segs)
+  local w = 0
+  for _, s in ipairs(segs) do w = w + H.dw(s[1]) end
+  return w
+end
+
+--- Control marks of agent `a` for the bottom edge of its box (DESIGN-v0.2-controls §6.1), as segs:
+--- " ✓12 ✗3 ?1 " (one leading and one trailing space, groups in the order ✓ ✗ ? …, empty groups left out).
+--- {} when every count is 0, when controls are off, or for a Workflow. `w` is the width available
+--- (default box_w - 1); groups that do not fit are dropped in the order ? → ✓ → …, and when ✗ alone does
+--- not fit nothing is drawn.
+function M.control_marks(state, a, view, w)
+  if not a or a.kind == "workflow" or not M.controls_enabled() then return {} end
+  w = w or (H.config().box_w - 1)
+  local counts = M.control_counts_of(state, a.id)
+  local drop = {}
+  local segs = marks_segs(counts, drop)
+  for _, k in ipairs({ "unknown", "pass", "live" }) do
+    if segs_width(segs) <= w then return segs end
+    drop[k] = true
+    segs = marks_segs(counts, drop)
+  end
+  if segs_width(segs) <= w then return segs end
+  return {}
+end
+
+-- 見出し・凡例に出すか（run 全体で 1 件でもあれば）と、その合計の文 "✓120 ✗7 ?1"
+local function totals_text(state)
+  if not M.controls_enabled() then return nil end
+  local tot = M.control_totals(state)
+  local mk = M.control_mark_chars()
+  local parts = {}
+  for _, k in ipairs({ "pass", "block", "unknown" }) do
+    local n = tonumber(tot[k]) or 0
+    if n > 0 then parts[#parts + 1] = mk[k] .. M.control_count_text(n) end
+  end
+  if #parts == 0 then return nil end
+  return table.concat(parts, " ")
+end
+M.control_totals_text = totals_text
+
 --- The four content lines of a box and its border color.
 -- node: visible() のノード。戻り値は4行ぶんの segs と、枠の色
 function M.box_spec(node, state, view)
@@ -1263,7 +1420,8 @@ local function summary(state)
   return n
 end
 
-local function draw_header(cv, state, view, mode)
+-- dir は箱の図の向き（"right" | "down"）。"down" のときだけ凡例の先頭に向きの切り替えの案内を足す（DESIGN-v0.2-vertical §5.5）
+local function draw_header(cv, state, view, mode, dir)
   local root = M.agent(state, "ROOT")
   local st = M.display_status(state, "ROOT") or root.status or "PENDING"
   local now = view.now or os.time()
@@ -1271,6 +1429,9 @@ local function draw_header(cv, state, view, mode)
   x = cv:put(x, 0, "  run " .. H.short_id(state.run_id) .. " · " .. short_path(state.cwd) .. " · ")
   x = cv:put(x, 0, M.status_tag(st), M.STATUS_HL[st])
   x = cv:put(x, 0, " · " .. summary(state) .. " agents")
+  -- 制御の合計（run 全体。全部 0 なら足さない：今の見出しと同じ。DESIGN-v0.2-controls §6.1）
+  local ctl = totals_text(state)
+  if ctl then x = cv:put(x, 0, " · " .. tr("graph.header_controls", { marks = ctl })) end
   local nw = M.waiting_count(state)
   if nw > 0 then x = cv:put(x, 0, tr("graph.h_waiting", { n = nw }), "AgentMapWaiting") end
   x = cv:put(x, 0, tr("graph.h_updated", { time = os.date("%H:%M:%S", now) }))
@@ -1285,7 +1446,11 @@ local function draw_header(cv, state, view, mode)
       or ((a and a.index) and ("[" .. a.index .. "] " .. (a.name or a.task or "")) or view.root)
     x = cv:put(x, 0, tr("graph.h_zoomed", { label = H.truncate(lab, 30) }), "AgentMapReview")
   end
-  local legend = {
+  local legend = {}
+  -- 縦向きのときだけ、横へ戻すキーの案内を凡例の先頭に置く（細い窓でも左端から見える）。
+  -- 横向きと一覧の見出しは今のまま（DESIGN-v0.2-vertical §5.5）
+  if mode == "box" and dir == "down" then legend[1] = { tr("graph.legend_dir_down"), "AgentMapDim" } end
+  vim.list_extend(legend, {
     { "[PENDING]", "AgentMapPending" }, { tr("graph.legend_grey") }, { "[RUNNING]", "AgentMapRunning" }, { tr("graph.legend_yellow") },
     { "[WAITING]", "AgentMapWaiting" }, { tr("graph.legend_purple") },
     { tr("graph.legend_paused"), "AgentMapPaused" }, { tr("graph.legend_orange") },
@@ -1293,10 +1458,29 @@ local function draw_header(cv, state, view, mode)
     { "[REVIEW]", "AgentMapReview" }, { tr("graph.legend_blue") },
     { "[DONE]", "AgentMapDone" }, { tr("graph.legend_green") },
     { "[REWORK]", "AgentMapRework" }, { "[FAILED]", "AgentMapFailed" }, { tr("graph.legend_red") },
-  }
+  })
   if M.progress_opts(view).config.enabled ~= false then
     legend[#legend + 1] = { tr("graph.legend_est"), "AgentMapDim" }
     legend[#legend + 1] = { "   " }
+  end
+  -- 制御の印の意味（run に 1 件でもあるときだけ。印は controls.marks の字に置き換える）
+  -- 判定なしの ? とキーの一覧の ? を見分けられるよう、印は「controls:」の組にまとめ、│ でキーの案内と分ける
+  if ctl then
+    local mk = M.control_mark_chars()
+    legend[#legend + 1] = { tr("graph.legend_controls_label") }
+    local parts = vim.split(tr("graph.legend_controls"), "  ", { plain = true })
+    for i, part in ipairs(parts) do
+      local k = ({ "pass", "block", "unknown" })[i]
+      local head, rest = part:match("^(%S+)(.*)$")
+      local gap = i < #parts and "  " or ""
+      if k and head then
+        legend[#legend + 1] = { mk[k], M.CONTROL_HL[k] }
+        legend[#legend + 1] = { rest .. gap }
+      else
+        legend[#legend + 1] = { part .. gap }
+      end
+    end
+    legend[#legend + 1] = { " │ " }
   end
   legend[#legend + 1] = { tr("graph.legend_keys", { mode = mode == "box" and tr("graph.mode_map") or tr("graph.mode_list") }), "AgentMapDim" }
   -- 畳んだ箱があると子が図から消えて見えるので、開き方をここに出す（- を押したことに気づけるように）
@@ -1309,25 +1493,17 @@ end
 -- ------------------------------------------------------------
 -- 箱の図（左→右）
 -- ------------------------------------------------------------
-local function box_layout(state, view, forest, cfg)
+-- 横向きの計画（DESIGN-v0.2-vertical §8.1・§8.2）：箱の中身もキャンバスも作らず、置く場所と幅だけを決める。
+-- 戻り値 { placed = 根の並び, width = right_draw が描く図の幅と同じ値 }
+local function right_plan(state, view, forest, cfg)
   local BW = cfg.box_w + 2 -- 枠込みの幅
   local BH = (cfg.box_h or 4) + 2
   local GAP = cfg.col_gap
   local RG = cfg.row_gap or 1
   local SW, SH = 14, 3 -- START / END の小さい箱
   local HALF = math.floor(GAP / 2)
-  local SEQ = "AgentMapEdgeSeq"
-  local nodes, order, edges = {}, {}, {}
 
   local function small(t) return t.kind == "start" or t.kind == "end" end
-  -- 枠の色（線を描くときに何度も使うので覚えておく）
-  local function border_of(t)
-    if not t._bhl then
-      local _, bh = M.box_spec(t, state, view)
-      t._bhl = bh or "AgentMapPending"
-    end
-    return t._bhl
-  end
   local function has_stages(t) return t.stages and #t.stages > 0 end
 
   -- 次の段・親の合流線へ出る線が要るか（段の最後の Agent から次へつなぐため）
@@ -1408,6 +1584,47 @@ local function box_layout(state, view, forest, cfg)
     top = top + r.h + RG + 1
   end
 
+  -- 幅（right_draw の中の width の集計と同じ値。§8.2）：置いた全部の箱の右端と、門の下の retry の行の右端
+  local width = 0
+  local function span(t)
+    width = math.max(width, t.x + t.bw)
+    if t.kind == "gate" and not small(t) then
+      local gi = t.info or M.gate_info(state, M.agent(state, t.agent_id) or {})
+      if gi and gi.retry_to then
+        local target = state.agents[gi.retry_to] or {}
+        width = math.max(width, t.x + 3 + H.dw("└─ retry ─▶ ") + H.dw("[" .. (target.index or "?") .. "]"))
+      end
+    end
+    for _, st in ipairs(t.stages or {}) do
+      for _, c in ipairs(st) do span(c) end
+    end
+  end
+  for _, r in ipairs(placed) do span(r) end
+  return { placed = placed, width = width }
+end
+
+-- 横向きを描く（今までの box_layout の後半。中身は変えていない）。戻り値に dir = "right" を足しただけ
+local function right_draw(state, view, plan, cfg)
+  local BW = cfg.box_w + 2 -- 枠込みの幅
+  local BH = (cfg.box_h or 4) + 2
+  local GAP = cfg.col_gap
+  local SW, SH = 14, 3 -- START / END の小さい箱
+  local HALF = math.floor(GAP / 2)
+  local SEQ = "AgentMapEdgeSeq"
+  local nodes, order, edges = {}, {}, {}
+  local placed = plan.placed
+
+  local function small(t) return t.kind == "start" or t.kind == "end" end
+  -- 枠の色（線を描くときに何度も使うので覚えておく）
+  local function border_of(t)
+    if not t._bhl then
+      local _, bh = M.box_spec(t, state, view)
+      t._bhl = bh or "AgentMapPending"
+    end
+    return t._bhl
+  end
+  local function has_stages(t) return t.stages and #t.stages > 0 end
+
   local cv = Canvas.new()
   local width = 0
   local late = {}
@@ -1481,6 +1698,11 @@ local function box_layout(state, view, forest, cfg)
         cv:put(ex, y + i, " │", border_hl)
       end
       cv:put(x, y + BH - 1, "└" .. string.rep("─", BW - 2) .. "┘", border_hl)
+      -- 制御の印は下の縁のセルに上書きするだけ（箱の幅・高さ・位置・線は変えない。DESIGN-v0.2-controls §6.1）
+      if t.kind == "agent" then
+        local cm = M.control_marks(state, M.agent(state, t.id), view, BW - 3)
+        if #cm > 0 then cv:put_segs(x + 1, y + BH - 1, cm) end
+      end
       for r = y, y + BH - 1 do cv:map(r, x, x + BW, t.id) end
       local status = t.kind == "gate" and gi.status or (t.kind == "group" and "PENDING")
         or (t.kind == "check" and gi.status)
@@ -1599,10 +1821,393 @@ local function box_layout(state, view, forest, cfg)
     if #list > 0 then paths[id] = list end
   end
   return {
-    mode = "box", width = width, height = #lines, nodes = nodes, edges = edges, order = order,
+    mode = "box", dir = "right", width = width, height = #lines, nodes = nodes, edges = edges, order = order,
     lines = lines, marks = marks, line_map = line_map, paths = paths,
   }
 end
+
+-- ------------------------------------------------------------
+-- 箱の図（上→下）。DESIGN-v0.2-vertical §3・§4・§8.3・§8.4
+-- 計画（down_shape → down_size → down_place）は箱の中身もキャンバスも作らず、幅と置く場所だけを決める。
+-- 描くのは down_draw。箱の中身は横向きと同じ box_spec・fit_segs・control_marks で作る
+-- ------------------------------------------------------------
+local DOWN_RAIL = 2 -- 折り返した段の左の幹：幹 1 桁＋空き 1 桁
+
+local function down_small(t) return t.kind == "start" or t.kind == "end" end
+local function down_has_stages(t) return t.stages and #t.stages > 0 end
+
+-- 1) 横の形（幅と折り返し）。高さには依らない。各ノードは 1 回だけ通る
+local function down_shape(t, aw, K)
+  t.bw, t.bh = K.BW, K.BH
+  if down_small(t) then t.bw, t.bh = K.SW, K.SH end
+  local hf = math.floor((t.bw - 1) / 2)
+  t.w, t.xo, t.cxo = t.bw, 0, hf
+  if not down_has_stages(t) then return end
+  for _, st in ipairs(t.stages) do
+    local inner = #st >= 2 and (aw - DOWN_RAIL) or aw
+    local total = 0
+    for i, m in ipairs(st) do
+      down_shape(m, inner, K)
+      total = total + m.w + (i > 1 and K.HG or 0)
+    end
+    st.rows = {}
+    if #st == 1 or total <= aw then
+      st.wrapped = false
+      local row = { w = total }
+      for _, m in ipairs(st) do row[#row + 1] = m end
+      st.rows[1] = row
+      st.w = total
+    else
+      st.wrapped = true
+      local row, maxw = nil, 0
+      for _, m in ipairs(st) do
+        if row and row.w + K.HG + m.w <= inner then
+          row[#row + 1] = m
+          row.w = row.w + K.HG + m.w
+        else
+          row = { m, w = m.w }
+          st.rows[#st.rows + 1] = row
+        end
+        maxw = math.max(maxw, row.w)
+      end
+      st.w = DOWN_RAIL + maxw
+    end
+    t.w = math.max(t.w, st.w)
+  end
+  -- 自分の箱は 1 段目の 1 行目の真ん中の上
+  local s1 = t.stages[1]
+  local row = s1.rows[1]
+  local start = s1.wrapped and DOWN_RAIL or math.floor((t.w - row.w) / 2)
+  local first, last = row[1], row[#row]
+  local c = math.floor(((start + first.cxo) + (start + row.w - last.w + last.cxo)) / 2)
+  t.xo = math.max(0, math.min(c - hf, t.w - t.bw))
+  t.cxo = t.xo + hf
+end
+
+-- 2) 縦の大きさと「下へ出る線が要るか」
+local function down_size(t, needed)
+  t.exit_needed, t.merge_row = needed, false
+  if not down_has_stages(t) then
+    t.h = t.bh
+    return
+  end
+  local h, n = t.bh, #t.stages
+  for k, st in ipairs(t.stages) do
+    st.cont = k < n or (needed and k == n)
+    st.h = 0
+    for _, row in ipairs(st.rows) do
+      row.h = 0
+      for _, m in ipairs(row) do
+        down_size(m, st.cont and not st.wrapped)
+        row.h = math.max(row.h, m.h)
+      end
+      st.h = st.h + 2 + row.h -- 横線の行＋▼ の行＋箱
+    end
+    h = h + st.h
+  end
+  local last = t.stages[n]
+  if needed and not last.wrapped and #last >= 2 then
+    t.merge_row = true -- 最後の段の合流の横線 1 行
+    h = h + 1
+  end
+  t.h = h
+end
+
+-- 3) 置く
+local function down_place(t, x, top, K)
+  t.bx, t.y = x, top
+  t.x, t.cx = x + t.xo, x + t.cxo
+  if not down_has_stages(t) then
+    t.ex = t.cx
+    return
+  end
+  local y = top + t.bh
+  for k, st in ipairs(t.stages) do
+    for _, row in ipairs(st.rows) do
+      row.bus_y = y
+      local mx
+      if st.wrapped then
+        mx = x + DOWN_RAIL
+      elseif k == 1 then
+        mx = x + math.floor((t.w - row.w) / 2)
+      else
+        local off = #row == 1 and row[1].cxo or math.floor((row.w - 1) / 2)
+        mx = math.max(x, math.min(t.cx - off, x + t.w - row.w))
+      end
+      for _, m in ipairs(row) do
+        down_place(m, mx, y + 2, K)
+        mx = mx + m.w + K.HG
+      end
+      y = y + 2 + row.h
+    end
+  end
+  local last = t.stages[#t.stages]
+  if last.wrapped then
+    t.ex = x
+  elseif #last == 1 then
+    t.ex = last[1].ex
+  else
+    local lo, hi = math.huge, -math.huge
+    for _, m in ipairs(last) do lo, hi = math.min(lo, m.ex), math.max(hi, m.ex) end
+    t.ex = math.max(lo, math.min(t.cx, hi))
+  end
+  if t.merge_row then t.merge_y = top + t.h - 1 end
+end
+
+--- Plan the top-to-bottom map for the available width `aw` (no canvas, no box contents).
+local function down_plan(view, forest, cfg, aw)
+  local K = { BW = cfg.box_w + 2, BH = (cfg.box_h or 4) + 2, HG = cfg.row_gap or 1, SW = 14, SH = 3 }
+  local top, placed, width = HEADER_ROWS, {}, 0
+  for i, root in ipairs(forest) do
+    local r = root
+    if i == 1 and root.id == "ROOT" and (view.root or "ROOT") == "ROOT" then
+      r = { id = "START", kind = "start", stages = { { root } }, children = { root } }
+    end
+    down_shape(r, aw, K)
+    down_size(r, false)
+    down_place(r, 0, top, K)
+    placed[#placed + 1] = r
+    width = math.max(width, r.w)
+    top = top + r.h + 1
+  end
+  return { placed = placed, width = width, K = K }
+end
+
+local function down_draw(state, view, plan)
+  local K = plan.K
+  local BW, BH, SW, SH = K.BW, K.BH, K.SW, K.SH
+  local SEQ = "AgentMapEdgeSeq"
+  local cv = Canvas.new()
+  local nodes, order, edges, late = {}, {}, {}, {}
+  local width = 0
+  local paths_xy = {}
+  local function lit(c) return c.kind == "agent" or c.kind == "check" end
+  local function path_new(id)
+    local pth = { cells = {}, seen = {} }
+    paths_xy[id] = pth
+    return pth
+  end
+  local function pc(pth, cx, cy)
+    local k = cx .. ":" .. cy
+    if not pth.seen[k] then
+      pth.seen[k] = true
+      pth.cells[#pth.cells + 1] = { cx, cy }
+    end
+  end
+  local function ph(pth, cy, xa, xb)
+    for cx = xa, xb, (xa <= xb and 1 or -1) do pc(pth, cx, cy) end
+  end
+  local function pv(pth, cx, ya, yb)
+    for cy = ya, yb, (ya <= yb and 1 or -1) do pc(pth, cx, cy) end
+  end
+  local function border_of(t)
+    if not t._bhl then
+      local _, bh = M.box_spec(t, state, view)
+      t._bhl = bh or "AgentMapPending"
+    end
+    return t._bhl
+  end
+
+  -- 箱 m から下へ出る線の始点。戻り値 x, y, 縁のセルを持つ箱（線のセルなら nil）
+  local function exit_start(m)
+    if not down_has_stages(m) then return m.cx, m.y + m.bh - 1, m end
+    local last = m.stages[#m.stages]
+    if last.wrapped then return m.bx, last.rows[#last.rows].bus_y, nil end
+    if m.merge_row then return m.ex, m.merge_y, nil end
+    return exit_start(last[1])
+  end
+  -- 下の縁の真ん中に ┬ を置く。制御の印が真ん中まで届いていれば置かない（印を欠かさない）
+  local function tap(m)
+    if m.tapped ~= nil then return m.tapped end
+    if m.mark_x1 and m.mark_x1 >= m.cx then
+      m.tapped = false
+    else
+      late[#late + 1] = { m.cx, m.y + m.bh - 1, border_of(m) }
+      m.tapped = true
+    end
+    return m.tapped
+  end
+
+  local function draw_small(t)
+    local x, y = t.x, t.y
+    local spec, border = M.box_spec(t, state, view)
+    cv:put(x, y, "┌" .. string.rep("─", SW - 2) .. "┐", border)
+    local tw = 0
+    for _, sg in ipairs(spec[1]) do tw = tw + H.dw(sg[1]) end
+    local lp = math.max(0, math.floor((SW - 2 - tw) / 2))
+    cv:put(x, y + 1, "│" .. string.rep(" ", lp), border)
+    local ex = cv:put_segs(x + 1 + lp, y + 1, fit_segs(spec[1], SW - 2 - lp - 1))
+    cv:put(ex, y + 1, " │", border)
+    cv:put(x, y + 2, "└" .. string.rep("─", SW - 2) .. "┘", border)
+    for r = y, y + SH - 1 do cv:map(r, x, x + SW, t.id) end
+    nodes[t.id] = { id = t.id, kind = t.kind, x = x, y = y, w = SW, h = SH,
+      status = t.kind == "start" and "DONE" or (t.status or "PENDING"), lines = M.box_lines_of(spec, SW - 4) }
+  end
+
+  local function draw(t)
+    local x, y = t.x, t.y
+    local gi
+    if down_small(t) then
+      draw_small(t)
+    else
+      local lines, border_hl
+      lines, border_hl, gi = M.box_spec(t, state, view)
+      t._bhl = border_hl or "AgentMapPending"
+      cv:put(x, y, "┌" .. string.rep("─", BW - 2) .. "┐", border_hl)
+      for i = 1, BH - 2 do
+        local segs = fit_segs(lines[i] or {}, BW - 4)
+        cv:put(x, y + i, "│ ", border_hl)
+        local ex = cv:put_segs(x + 2, y + i, segs)
+        cv:put(ex, y + i, " │", border_hl)
+      end
+      cv:put(x, y + BH - 1, "└" .. string.rep("─", BW - 2) .. "┘", border_hl)
+      if t.kind == "agent" then
+        local cm = M.control_marks(state, M.agent(state, t.id), view, BW - 3)
+        if #cm > 0 then
+          local ex = cv:put_segs(x + 1, y + BH - 1, cm)
+          t.mark_x1 = ex - 1 -- 印の最後のセル
+        end
+      end
+      for r = y, y + BH - 1 do cv:map(r, x, x + BW, t.id) end
+      local status = t.kind == "gate" and gi.status or (t.kind == "group" and "PENDING")
+        or (t.kind == "check" and gi.status)
+        or (M.agent(state, t.id).status or "PENDING")
+      nodes[t.id] = {
+        id = t.id, kind = t.kind, x = x, y = y, w = BW, h = BH, status = status,
+        index = t.kind == "agent" and M.agent(state, t.id).index or nil,
+        collapsed_count = t.collapsed_count, lines = M.box_lines_of(lines, BW - 4),
+      }
+    end
+    order[#order + 1] = t.id
+    width = math.max(width, x + t.bw)
+    -- 差し戻しの線は描かない（門の 4 行目の「→ retry [k]」が同じことを言う）。edges には今までどおり入れる
+    if t.kind == "gate" and gi and gi.retry_to then
+      edges[#edges + 1] = { from = t.id, to = gi.retry_to, kind = "retry", label = "retry" }
+    elseif t.kind == "gate" and gi and gi.escalate_to then
+      edges[#edges + 1] = { from = t.id, to = gi.escalate_to, kind = "retry", label = "escalate" }
+    end
+    if not down_has_stages(t) then return end
+    -- 先に子の箱を描く（印が縁のどこまであるかを知ってから線を引くため。並び順は親 → 子のまま）
+    for _, st in ipairs(t.stages) do
+      for _, c in ipairs(st) do draw(c) end
+    end
+
+    local s1 = t.stages[1]
+    local seq1 = t.kind == "start" or (#s1 == 1 and s1[1].kind == "end")
+    local railx = t.bx
+    local src = { { x = t.cx, y = t.y + t.bh - 1, node = t } } -- 次の段の最初の横線へ降りてくる線
+    local rail_from = nil -- 前の段が折り返していたら、その幹の最後の横線の行
+    local prev = nil
+    for k, st in ipairs(t.stages) do
+      local hl = (k == 1 and not seq1) and "AgentMapEdge" or SEQ
+      local bus1 = st.rows[1].bus_y
+      local lo, hi = math.huge, -math.huge
+      if rail_from then
+        cv:vline(railx, rail_from, bus1, hl)
+        lo, hi = railx, railx
+      else
+        for _, s in ipairs(src) do
+          if s.node then s.tapped = tap(s.node) end
+          -- ┬ を置けなかった箱（印が真ん中まで届いている）は、縁の 1 行下から線を始める
+          local y0 = (s.node and not s.tapped) and s.y + 1 or s.y
+          cv:vline(s.x, y0, bus1, hl)
+          if y0 ~= s.y then cv:bit(s.x, y0, U, hl) end -- 縁のすぐ下のセルは上へつながる形（┴ / │）にする
+          lo, hi = math.min(lo, s.x), math.max(hi, s.x)
+        end
+      end
+      for r, row in ipairs(st.rows) do
+        local by = row.bus_y
+        local a, b = math.huge, -math.huge
+        for _, c in ipairs(row) do a, b = math.min(a, c.cx), math.max(b, c.cx) end
+        if st.wrapped then a = railx end
+        if r == 1 then a, b = math.min(a, lo), math.max(b, hi) end
+        cv:hline(by, a, b, hl, false, false)
+        for _, c in ipairs(row) do
+          cv:bit(c.cx, by, D, hl)
+          cv:put(c.cx, by + 1, "▼", hl)
+          if t.kind ~= "start" and lit(c) then
+            local pth = path_new(c.id)
+            local sx
+            if rail_from then
+              pv(pth, railx, rail_from, bus1)
+              sx = railx
+            else
+              local s
+              for _, q in ipairs(src) do
+                if not s or math.abs(q.x - c.cx) < math.abs(s.x - c.cx) then s = q end
+              end
+              if s.node == nil or s.tapped then pc(pth, s.x, s.y) end
+              pv(pth, s.x, s.y + 1, bus1)
+              sx = s.x
+            end
+            if st.wrapped and r > 1 then
+              ph(pth, bus1, sx, railx)
+              pv(pth, railx, bus1, by)
+              ph(pth, by, railx, c.cx)
+            else
+              ph(pth, by, sx, c.cx)
+            end
+            pc(pth, c.cx, by + 1)
+          end
+          if k == 1 then
+            edges[#edges + 1] = { from = t.id, to = c.id,
+              kind = c.kind == "gate" and "gate" or c.kind == "check" and "check" or (seq1 and "seq" or "child") }
+          else
+            for _, m in ipairs(prev) do
+              edges[#edges + 1] = { from = m.id, to = c.id, kind = c.kind == "gate" and "gate" or "seq" }
+            end
+          end
+        end
+      end
+      if st.wrapped then cv:vline(railx, bus1, st.rows[#st.rows].bus_y, hl) end
+      -- 次の段（または親の合流）へ
+      src, rail_from = {}, nil
+      if st.cont then
+        if st.wrapped then
+          rail_from = st.rows[#st.rows].bus_y
+        else
+          for _, m in ipairs(st) do
+            local ex, ey, bn = exit_start(m)
+            src[#src + 1] = { x = ex, y = ey, node = bn }
+          end
+        end
+      end
+      prev = st
+    end
+    -- 最後の段の合流の横線（2 つ以上が並んでいて、下へ出る線が要るとき）
+    if t.merge_row then
+      local lo, hi = math.huge, -math.huge
+      for _, s in ipairs(src) do
+        local tapped = s.node == nil or tap(s.node)
+        local y0 = tapped and s.y or s.y + 1
+        cv:vline(s.x, y0, t.merge_y, SEQ)
+        if y0 ~= s.y then cv:bit(s.x, y0, U, SEQ) end
+        lo, hi = math.min(lo, s.x), math.max(hi, s.x)
+      end
+      cv:hline(t.merge_y, lo, hi, SEQ, false, false)
+    end
+  end
+  for _, r in ipairs(plan.placed) do draw(r) end
+  for _, e in ipairs(late) do cv:put(e[1], e[2], "┬", e[3]) end
+
+  draw_header(cv, state, view, "box", "down")
+  local lines, marks, line_map = cv:finish()
+  local paths = {}
+  for id, pth in pairs(paths_xy) do
+    local list = {}
+    for _, c in ipairs(pth.cells) do
+      local cb = cv.colbyte[c[2]]
+      local b0, b1 = cb and cb[c[1]], cb and cb[c[1] + 1]
+      if b0 and b1 and b1 > b0 and b1 <= #(lines[c[2] + 1] or "") then list[#list + 1] = { c[2], b0, b1 } end
+    end
+    if #list > 0 then paths[id] = list end
+  end
+  return {
+    mode = "box", dir = "down", width = width, height = #lines, nodes = nodes, edges = edges, order = order,
+    lines = lines, marks = marks, line_map = line_map, paths = paths,
+  }
+end
+
 
 --- Fit box content lines into width `w` as plain strings.
 function M.box_lines_of(spec_lines, w)
@@ -1678,6 +2283,8 @@ local function tree_segs(t, state, view)
   if t.id ~= "ROOT" and a.task and a.task ~= a.name then
     segs[#segs + 1] = { "   " .. a.task, "AgentMapDim" }
   end
+  -- 制御の印は行の最後（幅で切るのは clip_segs。DESIGN-v0.2-controls §6.1）
+  vim.list_extend(segs, M.control_marks(state, a, view, math.huge))
   return segs
 end
 
@@ -1777,10 +2384,24 @@ end
 -- ------------------------------------------------------------
 -- 入口
 -- view = { root = "ROOT"|id, collapsed = {id=true}, mode = "box"|"tree"|"auto", width = 列数, now = 秒,
+--          direction = "right"|"down"|nil（図の上の V で選んだ向き。nil なら設定の direction）,
 --          stats = stats.load() の結果, progress = config.progress }
--- 戻り値の paths（box だけ）= { [id] = { {row0, byte0, byte1}, … } }：その箱へ入る線のセル（親側 → ▶）
+-- 向きの選び方（DESIGN-v0.2-vertical §5.2。mode と direction は view の値があればそれ、無ければ設定の値）:
+--   mode = "tree"                → 一覧
+--   direction = "right"          → 横（mode = "auto" で入らなければ一覧）
+--   direction = "down"（既定）   → 縦（mode = "auto" で入らなければ一覧）
+--   direction = "auto"           → 横で入れば横 → 縦で入るか mode = "box" なら縦 → 一覧
+-- 「入る」は図の幅が view.width 以下のこと。向きを選ぶ段では幅だけを計算し、描くのは選んだ 1 つだけ（§7）
+-- 戻り値: mode = "box"|"tree"、dir = "right"|"down"（box のときだけ。tree では nil）、width、height、
+--   nodes、edges、order、lines、marks、line_map、
+--   paths（box だけ）= { [id] = { {row0, byte0, byte1}, … } }：その箱へ入る線のセル（親側 → ▶ / ▼）
 -- ------------------------------------------------------------
+local DIRECTIONS = { right = true, down = true, auto = true }
+
 --- Lay out the map (box or tree view): lines, highlights, and the cursor-to-id tables.
+-- `view.direction` (or the `direction` option) picks the flow of the box map: "down" (default),
+-- "right", or "auto" (left to right when it fits, else top to bottom). The result has `dir`
+-- ("right" | "down") when `mode == "box"`.
 function M.layout(state, view)
   state = state or {}
   state.agents = state.agents or {}
@@ -1788,13 +2409,27 @@ function M.layout(state, view)
   local cfg = H.config()
   ensure_highlights()
   local mode = view.mode or cfg.mode or "auto"
+  -- view の値 → 設定の値 → 既定の順に、知っている向きを使う
+  local dir = DEFAULTS.direction
+  if DIRECTIONS[view.direction] then dir = view.direction
+  elseif DIRECTIONS[cfg.direction] then dir = cfg.direction end
   local width = view.width or 120
   local forest = M.visible(state, view)
   if mode ~= "tree" then
-    local L = box_layout(state, view, forest, cfg)
-    if mode == "box" or L.width <= width then return L end
+    if dir ~= "down" then
+      local P = right_plan(state, view, forest, cfg)
+      if P.width <= width or (mode == "box" and dir == "right") then return right_draw(state, view, P, cfg) end
+    end
+    if dir ~= "right" then
+      local P = down_plan(view, forest, cfg, width)
+      if P.width <= width or mode == "box" then return down_draw(state, view, P) end
+    end
   end
   return tree_layout(state, view, forest, width)
 end
+
+-- 試験用（DESIGN-v0.2-vertical §9.1 の 12：計画の幅＝描いた幅）
+M._right_plan, M._right_draw, M._down_plan, M._down_draw = right_plan, right_draw, down_plan, down_draw
+M._config = H.config
 
 return M

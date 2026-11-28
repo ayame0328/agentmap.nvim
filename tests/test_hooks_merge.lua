@@ -14,6 +14,8 @@
 --     （DESIGN-v0.1.2-steer2 §8）
 --   ・v0.1.2（handback）：記録係の PreToolUse に SubagentHandback、matcher SubagentHandback の門番
 --     （--handback relay|deny）、features().handback、古い登録は outdated（DESIGN-v0.1.2-handback §6）
+--   ・v0.2（controls）：PermissionDenied は任意（status() は見ない）、install() で足す。wrap_command() と
+--     foreign_hooks()。包み越しの検査 hook は install() で変わらない（DESIGN-v0.2-controls §7）
 local t = require("t")
 local J = require("agentmap.jsonfmt")
 local hooks = require("agentmap.hooks")
@@ -121,7 +123,7 @@ t.eq(J.encode(J.decode(real_like)) .. "\n", real_like, "設定の例も書式が
 
 -- 2. merge（表の上だけ）
 local desired = hooks.desired(CMD)
-t.eq(#J.keys(desired), 9, "登録するイベントは 9 個")
+t.eq(#J.keys(desired), 10, "登録するイベントは 10 個（v0.2 で PermissionDenied）")
 t.eq(desired.PostToolUse[1].matcher, "Agent|AskUserQuestion|Write|Edit|MultiEdit|NotebookEdit|Bash|EnterWorktree|ExitWorktree|TaskCreate|TaskUpdate|TaskList|SendMessage", "PostToolUse の対象（手順表の 3 つと SendMessage を含む）")
 t.eq(hooks._steer_cfg(nil).mode, "stop", "既定の steer.mode は stop（0.1.2）")
 t.eq(desired.PreToolUse[1].matcher, "Agent|AskUserQuestion|SubagentHandback", "PreToolUse の 1 組目は Agent・AskUserQuestion・SubagentHandback（記録）")
@@ -143,18 +145,18 @@ t.eq(desired.PreToolUse[2].hooks[1].timeout, 630, "配達の門番の timeout �
 t.eq(desired.SubagentStop[1].hooks[1].timeout, 630, "SubagentStop の timeout は 630")
 t.eq(desired.PreToolUse[1].hooks[1].timeout, 10, "記録用の timeout は 10 のまま")
 t.eq(desired.SessionEnd[1].hooks[1].timeout, 10, "SessionEnd の timeout は 10")
-t.eq(#hooks.events(), 11, "events() は 11 件（steer 有効）")
-t.eq(#hooks.events({ enabled = false }), 11, "steer 無効でも pause 有効なら配達の組は残る（11 件）")
-t.eq(#hooks.events({ enabled = false }, false), 9, "events() は 9 件（steer も pause も無効）")
+t.eq(#hooks.events(), 12, "events() は 12 件（steer 有効）")
+t.eq(#hooks.events({ enabled = false }), 12, "steer 無効でも pause 有効なら配達の組は残る（12 件）")
+t.eq(#hooks.events({ enabled = false }, false), 10, "events() は 10 件（steer も pause も無効）")
 local function ev_opts(list, name)
   for _, e in ipairs(list) do if e[1] == name then return e[3] or {} end end
   return {}
 end
 t.eq(ev_opts(hooks.events({ enabled = true, at_stop = false }, false), "SubagentStop").steer, true,
   "at_stop は廃止：false でも steer 有効なら SubagentStop は配達する（常に on）")
-t.eq(#hooks.events({ enabled = true, mode = "stop" }, false), 9, "mode stop・pause 無効なら PreToolUse の配達の組は登録しない（9 件）")
-t.eq(#hooks.events({ enabled = true, mode = "deny" }, false), 11, "mode deny なら pause 無効でも PreToolUse の配達の組と SubagentHandback の門番は残る（11 件）")
-t.eq(#hooks.events({ enabled = true, mode = "context" }, false), 11, "mode context も同じ（11 件）")
+t.eq(#hooks.events({ enabled = true, mode = "stop" }, false), 10, "mode stop・pause 無効なら PreToolUse の配達の組は登録しない（10 件）")
+t.eq(#hooks.events({ enabled = true, mode = "deny" }, false), 12, "mode deny なら pause 無効でも PreToolUse の配達の組と SubagentHandback の門番は残る（12 件）")
+t.eq(#hooks.events({ enabled = true, mode = "context" }, false), 12, "mode context も同じ（12 件）")
 t.eq(ev_opts(hooks.events({ enabled = false }, false), "SubagentStop").steer or false, false,
   "steer も pause も無効なら SubagentStop は記録だけ")
 t.eq(desired.SessionStart[1].matcher, nil, "SessionStart に matcher は付けない")
@@ -207,7 +209,7 @@ for _, ev in ipairs(J.keys(merged.hooks)) do
     end
   end
 end
-t.eq(n_ours, 11, "自分の分はちょうど 11 個")
+t.eq(n_ours, 12, "自分の分はちょうど 12 個")
 local again, changed2 = hooks.merge(merged, desired)
 t.ok(not changed2, "2 回目の merge は変更なし")
 t.eq(J.encode(again), J.encode(merged), "2 回目の結果も同じ")
@@ -235,7 +237,7 @@ t.matches(after, "\n$", "末尾に改行")
 t.matches(info.diff or "", '%+            "command": "python3 /opt/test/bin/agentmap%-collect"', "差分に追加分が出る")
 t.matches(info.diff or "", '%-            "command": "python3 /home/user/%.config/nvim/bin/agentflow%-collect"', "差分に古い登録の削除が出る")
 t.ok(not after:find("agentflow-collect", 1, true), "改名前の登録は残らない（記録が二重にならない）")
-t.eq(select(2, after:gsub("agentmap%-collect", "")), 11, "新しい登録はちょうど 11 個")
+t.eq(select(2, after:gsub("agentmap%-collect", "")), 12, "新しい登録はちょうど 12 個")
 t.ok(after:find("echo 他人の hook", 1, true), "他人の hook は残る")
 
 local ok2, info2 = hooks.install({ path = path, cmd = CMD, yes = true })
@@ -379,9 +381,9 @@ t.ok(oko and not infoo.changed, "他人の PreToolUse があっても自分の 3
 -- steer.enabled = false（と pause.enabled = false）→ 1 組に戻る（outdated ではなく installed）
 local config0 = require("agentmap.config")
 config0.setup({ steer = false })
-t.eq(#hooks.events(), 11, "steer = false でも pause が有効なら events() は 11 件")
+t.eq(#hooks.events(), 12, "steer = false でも pause が有効なら events() は 12 件")
 config0.setup({ steer = false, pause = false })
-t.eq(#hooks.events(), 9, "steer = false・pause = false なら events() は 9 件")
+t.eq(#hooks.events(), 10, "steer = false・pause = false なら events() は 10 件")
 t.eq(hooks.status(dir .. "/v01.json"), "outdated", "steer を切ると、配達の組の残った登録は outdated")
 local okf, infof = hooks.install({ path = dir .. "/v01.json", cmd = CMD, yes = true, quiet = true })
 t.ok(okf and infof.changed, "steer = false で登録し直せる")
@@ -399,7 +401,7 @@ t.eq(dctx.PreToolUse[2].hooks[1].command, "[ -e " .. hooks.quote(root0 .. "/stee
   .. CMD .. " --steer --mode context", "mode = context：門番は steer.pending を見て --mode context（v0.1.1 の語）")
 t.eq(dctx.SubagentStop[1].hooks[1].command, CMD .. " --steer --mode context --at-stop --record",
   "mode = context：at_stop = false は無視、SubagentStop は --at-stop 付きで配達")
-t.eq(#hooks.events(), 11, "mode = context・pause 無効でも PreToolUse の配達（と SubagentHandback の門番 deny）は残る")
+t.eq(#hooks.events(), 12, "mode = context・pause 無効でも PreToolUse の配達（と SubagentHandback の門番 deny）は残る")
 config0.setup({ steer = { at_stop = false } })
 t.eq(hooks.desired(CMD).SubagentStop[1].hooks[1].command, CMD .. " --steer --mode stop --pause --max-wait 600 --record",
   "at_stop = false を書いても既定の mode stop の command のまま")
@@ -446,7 +448,7 @@ t.eq(hooks.timeout_for({ "SessionEnd", nil, { sync = true } }), 10, "timeout_for
 local fpath = dir .. "/v012.json"
 write(fpath, J.encode(J.obj({ { "hooks", hooks.desired(CMD) } })) .. "\n")
 t.eq(hooks.features(fpath), { steer = true, pause = true, max_wait = 600, guard_timeout = 630, stop_timeout = 630,
-  mode = "stop", at_stop = true, sendmessage = true, handback = "relay" },
+  mode = "stop", at_stop = true, sendmessage = true, handback = "relay", permission_denied = true },
   "features()：v0.1.2 の登録は --steer・--pause・--max-wait 600・timeout 630・mode stop・SendMessage・--handback relay")
 t.eq(hooks.status(fpath), "installed", "v0.1.2 の登録は installed")
 -- v0.1.1 の形（mode deny --at-stop・--pause 無し・timeout 10・SendMessage 無し）→ outdated
@@ -454,12 +456,13 @@ local V011_MATCHER = "Agent|AskUserQuestion|Write|Edit|MultiEdit|NotebookEdit|Ba
 local function v011_hooks(cmd)
   local h = J.decode(J.encode(hooks.desired(cmd, { steer = { mode = "deny" }, pause = false })))
   h.PostToolUse[1].matcher = V011_MATCHER
+  J.del(h, "PermissionDenied") -- v0.1.1 の登録には無い（v0.2 で足した任意の 1 件）
   return h
 end
 local v011 = dir .. "/v011.json"
 write(v011, J.encode(J.obj({ { "hooks", v011_hooks(CMD) } })) .. "\n")
 t.eq(hooks.features(v011), { steer = true, pause = false, guard_timeout = 10, stop_timeout = 10, mode = "deny", at_stop = true,
-  sendmessage = false, handback = "deny" }, "features()：v0.1.1 の登録は mode deny・--at-stop・--pause 無し・timeout 10・SendMessage 無し")
+  sendmessage = false, handback = "deny", permission_denied = false }, "features()：v0.1.1 の登録は mode deny・--at-stop・--pause 無し・timeout 10・SendMessage 無し")
 t.eq(hooks.status(v011), "outdated", "v0.1.1 の登録は outdated")
 t.eq(hooks.status(v011, { mode = "deny" }, false), "outdated", "pause を切り mode deny でも、SendMessage が無いので outdated")
 local v011b = J.decode(read(v011))
@@ -495,8 +498,8 @@ short.hooks.Stop[1].hooks[1].timeout = 10
 write(dir .. "/short.json", J.encode(short) .. "\n")
 t.eq(hooks.status(dir .. "/short.json"), "outdated", "Stop の timeout だけ 10 でも outdated")
 t.eq(hooks.features(dir .. "/short.json").stop_timeout, 10, "features()：stop_timeout は小さい方")
-t.eq(hooks.features(dir .. "/nothing.json"), { steer = false, pause = false, at_stop = false, sendmessage = false, handback = false },
-  "features()：ファイルが無ければ全部 false（mode は nil）")
+t.eq(hooks.features(dir .. "/nothing.json"), { steer = false, pause = false, at_stop = false, sendmessage = false, handback = false,
+  permission_denied = false }, "features()：ファイルが無ければ全部 false（mode は nil）")
 -- 登録し直すと installed、2 回目は変更なし
 local okp, infop = hooks.install({ path = v011, cmd = CMD, yes = true, quiet = true })
 t.ok(okp and infop.changed, "v0.1.1 の登録から登録し直せる")
@@ -673,6 +676,134 @@ do
   config.setup({ hooks = { settings_path = p8 } })
   t.eq(ui.steer_hooks_ok(), true, "設定で一時停止を戻しても、登録し直す前の s は通る（届け方は同じ stop）")
   config.setup({})
+end
+
+-- 9. v0.2（DESIGN-v0.2-controls §3.2・§7）：PermissionDenied（任意）、包みの command、foreign_hooks()
+do
+  local config = require("agentmap.config")
+  config.setup({})
+  local d9 = hooks.desired(CMD)
+  local pd = d9.PermissionDenied and d9.PermissionDenied[1]
+  t.ok(pd ~= nil and pd.matcher == nil, "desired に PermissionDenied（matcher 無し）")
+  t.eq(pd and pd.hooks[1].command, CMD, "PermissionDenied は記録用の command そのまま（答えを返す語を付けない）")
+  t.eq(pd and pd.hooks[1].async, true, "PermissionDenied は async")
+  t.eq(pd and pd.hooks[1].timeout, 10, "PermissionDenied の timeout は 10")
+  local function has_pd(list)
+    for _, e in ipairs(list) do if e[1] == "PermissionDenied" then return (e[3] or {}).optional == true end end
+    return false
+  end
+  t.ok(has_pd(hooks.events()) and has_pd(hooks.events({ enabled = false }, false)), "events() は設定によらず PermissionDenied（optional）を返す")
+
+  -- v0.1.2 の登録（PermissionDenied が無い）→ installed のまま・features().permission_denied = false
+  local p9 = dir .. "/v012_nopd.json"
+  local h012 = J.decode(J.encode(d9))
+  J.del(h012, "PermissionDenied")
+  write(p9, J.encode(J.obj({ { "hooks", h012 } })) .. "\n")
+  t.eq(hooks.status(p9), "installed", "v0.1.2 の登録（PermissionDenied 無し）は installed のまま")
+  t.eq(hooks.features(p9).permission_denied, false, "features().permission_denied = false（登録なし）")
+  -- 包み越しの他人の検査 hook を足しておく：install() で 1 字も変わらないこと
+  local wrapped_cmd = assert(hooks.wrap_command("$HOME/.claude/hooks/protect-folders.py",
+    { name = "protect-folders", root = "/tmp/agentmap-test/store", python = { "python3" } }))
+  local s9 = J.decode(read(p9))
+  local pre = s9.hooks.PreToolUse
+  pre[#pre + 1] = J.obj({ { "matcher", "Bash" }, { "hooks", J.array({ J.obj({ { "type", "command" },
+    { "command", wrapped_cmd }, { "timeout", 5 } }) }) } })
+  write(p9, J.encode(s9) .. "\n")
+  t.eq(hooks.is_ours({ command = wrapped_cmd }), false, "包み越しの検査 hook は is_ours ではない")
+  t.eq(hooks.status(p9), "installed", "包み越しの検査 hook があっても installed")
+  local ok9, info9 = hooks.install({ path = p9, root = "/tmp/agentmap-test/store", yes = true, quiet = true })
+  t.ok(ok9 and info9.changed, "install() は PermissionDenied を足す")
+  local after9 = J.decode(read(p9))
+  t.ok(after9.hooks.PermissionDenied ~= nil, "install() の後 PermissionDenied がある")
+  t.eq(hooks.features(p9).permission_denied, true, "features().permission_denied = true")
+  t.eq(hooks.status(p9), "installed", "足した後も installed")
+  local kept
+  for _, g in ipairs(after9.hooks.PreToolUse) do
+    if g.matcher == "Bash" then kept = g end
+  end
+  t.eq(kept and J.encode(kept), J.encode(pre[#pre]), "包み越しの検査 hook は install() で 1 字も変わらない")
+  local ok9b, info9b = hooks.install({ path = p9, root = "/tmp/agentmap-test/store", yes = true, quiet = true })
+  t.ok(ok9b and not info9b.changed, "2 回目の install() は no change")
+
+  -- wrap_command()
+  t.eq(hooks.wrapper_path(), hooks.plugin_dir() .. "/bin/agentmap-wrap", "wrapper_path()")
+  t.ok(vim.uv.fs_stat(hooks.wrapper_path()) ~= nil, "bin/agentmap-wrap がある")
+  t.eq(wrapped_cmd, "H='$HOME/.claude/hooks/protect-folders.py'; W=" .. hooks.quote(hooks.wrapper_path())
+    .. '; if [ -r "$W" ] && command -v python3 >/dev/null 2>&1; then exec python3 "$W" --root /tmp/agentmap-test/store'
+    .. ' --name protect-folders -- "$H"; else exec sh -c "$H"; fi', "wrap_command() の形（§7.1）")
+  local function sh_n(cmd)
+    local r = vim.system({ "sh", "-n", "-c", cmd }):wait()
+    return r.code == 0
+  end
+  t.ok(sh_n(wrapped_cmd), "wrap_command() の出力は sh -n を通る")
+  local q = assert(hooks.wrap_command([[echo 'it''s' "$X" | grep -q x]], { root = "/tmp/r o'ot", python = { "py", "-3" } }))
+  t.ok(sh_n(q), "単引用符入りの command・root でも sh -n を通る")
+  t.matches(q, "command %-v py >/dev/null 2>&1; then exec py %-3 \"%$W\"", "python = { 'py', '-3' }：command -v は最初の語、exec は全部")
+  t.matches(q, "%-%-name echo ", "--name 無し → command の最初の語の basename")
+  t.eq(hooks._wrap_name(nil, "'/opt/x/protect folders.py' --x"), "protect", "名前：空白で切った最初の語（前後の引用符は外す）の basename")
+  t.eq(hooks._wrap_name("bad name!", "/a/b/c.sh"), "c.sh", "形の違う name は basename から作り直す")
+  t.eq(select(2, hooks.wrap_command("  ")), "command", "空の command は nil, 'command'")
+  t.eq(select(2, hooks.wrap_command("x", { python = {} })), "python", "Python が無ければ nil, 'python'")
+  -- 実際に sh で動かす：包み越しと、包みが無いとき（本物を直に動かす）で結果が同じ
+  if vim.fn.executable("python3") == 1 then
+    local real = [[cat >/dev/null; echo "o'k"; echo err >&2; exit 2]]
+    local tmp_root = vim.fn.tempname()
+    local function run(cmd)
+      local r = vim.system({ "sh", "-c", cmd }, { stdin = '{"session_id":"s9","hook_event_name":"PreToolUse","cwd":"/home/user/work/demo"}' }):wait()
+      return { r.code, r.stdout, r.stderr }
+    end
+    local via = run(assert(hooks.wrap_command(real, { root = tmp_root, name = "t9", python = { "python3" } })))
+    local direct = run(assert(hooks.wrap_command(real, { root = tmp_root, name = "t9", python = { "python3" }, wrapper = "/nonexistent/agentmap-wrap" })))
+    t.eq(via, { 2, "o'k\n", "err\n" }, "包み越し：終了コード・stdout・stderr がそのまま")
+    t.eq(direct, via, "包みが無い → sh -c で本物を直に動かす（結果は同じ）")
+    t.ok(vim.uv.fs_stat(tmp_root .. "/projects/-home-user-work-demo/runs/s9/controls/ROOT~t9~none.cnt") ~= nil, "包み越しのときだけ .cnt ができる")
+    vim.fn.delete(tmp_root, "rf")
+  else
+    t.skip("python3 not found: wrap_command run")
+  end
+
+  -- foreign_hooks()
+  local user = dir .. "/fh_user.json"
+  local proj = dir .. "/fh_proj"
+  vim.fn.mkdir(proj .. "/.claude", "p")
+  write(user, J.encode(J.obj({ { "hooks", J.obj({
+    { "PreToolUse", J.array({
+      J.obj({ { "matcher", "Bash" }, { "hooks", J.array({
+        J.obj({ { "type", "command" }, { "command", wrapped_cmd }, { "timeout", 5 } }),
+        J.obj({ { "type", "command" }, { "command", "python3 /opt/test/bin/agentmap-collect --steer" } }),
+      }) } }),
+    }) },
+    { "Stop", J.array({ J.obj({ { "hooks", J.array({
+      J.obj({ { "type", "command" }, { "command", "make test" }, { "async", true } }),
+      J.obj({ { "type", "prompt" }, { "prompt", "Is the work done?" } }),
+    }) } }) }) },
+  }) } })) .. "\n")
+  write(proj .. "/.claude/settings.json", J.encode(J.obj({ { "hooks", J.obj({
+    { "SubagentStop", J.array({ J.obj({ { "hooks", J.array({
+      J.obj({ { "type", "command" }, { "command", q } }) }) } }) }) } }) } })) .. "\n")
+  write(proj .. "/.claude/settings.local.json", J.encode(J.obj({ { "hooks", J.obj({
+    { "PostToolUse", J.array({ J.obj({ { "matcher", "Write" }, { "hooks", J.array({
+      J.obj({ { "type", "command" }, { "command", "H=/bin/true; W=/x/agentmap-wrap; exec python3 \"$W\" --name=lint -- \"$H\"" } }) }) } }) }) } }) } })) .. "\n")
+  local fh = hooks.foreign_hooks({ path = user, cwd = proj })
+  local by = {}
+  for _, h in ipairs(fh) do by[(h.name or h.command or h.type)] = h end
+  t.eq(#fh, 5, "foreign_hooks()：自分の分（agentmap-collect）を除いて 5 件")
+  local pf = by["protect-folders"]
+  t.ok(pf and pf.wrapped and pf.event == "PreToolUse" and pf.matcher == "Bash" and pf.timeout == 5 and pf.async == false
+    and pf.path == user and pf.type == "command", "包み越し：wrapped・event・matcher・timeout・path")
+  t.eq(pf and pf.real, "$HOME/.claude/hooks/protect-folders.py", "real は H='…' の中身")
+  local mt = by["make test"]
+  t.ok(mt and mt.wrapped == false and mt.async == true and mt.name == nil and mt.real == nil, "包んでいない command")
+  local pr = by["prompt"]
+  t.ok(pr and pr.type == "prompt" and pr.wrapped == false and pr.command == nil, "type prompt の hook は wrapped = false で出る")
+  local ech = by["echo"]
+  t.ok(ech and ech.wrapped and ech.event == "SubagentStop" and ech.path == proj .. "/.claude/settings.json",
+    "プロジェクトの settings.json も読む（name は --name 無しの basename）")
+  t.eq(ech and ech.real, [[echo 'it''s' "$X" | grep -q x]], "real：'\\'' を戻す")
+  local lint = by["lint"]
+  t.ok(lint and lint.path == proj .. "/.claude/settings.local.json" and lint.real == "/bin/true", "settings.local.json も読む・--name=・H= の素の語")
+  t.eq(hooks._wrapped_real("python3 /x/agentmap-wrap --name a -- '/p/q.sh'"), "/p/q.sh", "H= が無ければ ' -- ' の後ろ")
+  t.eq(#hooks.foreign_hooks({ path = dir .. "/none.json", cwd = dir .. "/none" }), 0, "設定が無ければ 0 件")
 end
 
 vim.fn.delete(dir, "rf")

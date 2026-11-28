@@ -4,6 +4,7 @@
 local t = require("t")
 local md = require("agentmap.md")
 require("agentmap.i18n").setup("en")
+require("agentmap.config").setup({ direction = "right" }) -- 横向きの図と flowchart LR を前提にした試験（DESIGN-v0.2-vertical 付録 F の 2）
 
 local function body(html)
   return html:match("<main>\n(.*)\n</main>") or ""

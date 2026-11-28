@@ -112,6 +112,72 @@ local function norm_answers(a)
   return out
 end
 
+-- ---------- 制御（controls。DESIGN-v0.2-controls §3.3・§4.4・§4.5）の小道具 ----------
+
+-- 鍵やパスワードらしい部分を *** にする（収集係の redact() と同じ規則を Vim の正規表現で書いたもの）
+local SECRET_KV = [[\c\v((api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization)["']?\s*[=:]\s*["']?(bearer\s+)?|bearer\s+)[^ \t\r\n"']+]]
+local SECRET_TOK = [[\C\v<(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{30,})]]
+
+-- v0.2 で足した形（初回レビューの指摘 12。収集係・包みの SECRET_MORE と同じ順・同じ規則）
+local V = [[[^ \t\r\n"']+]]
+local SECRET_MORE = {
+  -- mysql / mariadb の -pVALUE（-p の直後に値が続く形だけ）
+  { [[\C\v((mysql|mariadb)[^\r\n|;&]{-}[ \t]-p["']?)]] .. V, [[\1***]] },
+  -- sshpass -p VALUE、docker / podman login -p VALUE
+  { [[\C\v((sshpass|(docker|podman)[ \t]+login)[^\r\n|;&]{-}[ \t]-p[ \t]*["']?)]] .. V, [[\1***]] },
+  -- --password VALUE / --token=VALUE など
+  { [[\c\v(--(password|passwd|passphrase|pass|token|secret|api-key|api_key|apikey|with-token|access-token]]
+    .. [[|auth-token|client-secret|secret-key)([ \t\r\n]+|[=])["']?)]] .. V, [[\1***]] },
+  -- URL の中の user:password@
+  { [[\C\v(://[^ \t\r\n/@:"']*:)[^ \t\r\n/?#"']+\@]], [[\1***@]] },
+  -- curl の -u user:password / --user / --proxy-user / -U（コロンを含む形だけ）
+  { [[\C\v((^|[ \t\r\n])(-[uU][ \t\r\n]*|--(proxy-)?user([ \t\r\n]+|[=]))["']?[^ \t\r\n:"']+:)]] .. V, [[\1***]] },
+  -- *_PASS= / *_PWD= / *_KEY= と、名前が PASSWORD / PASSWD / TOKEN / SECRET で終わる代入（PGPASSWORD= も。MONKEY= は対象外）
+  { [[\c\v([A-Za-z0-9_]*(_(pass|pwd|key)|password|passwd|token|secret)[ \t]*[=][ \t]*["']?)]] .. V, [[\1***]] },
+  -- 鍵の名前の後ろに空白か = か : で値が続く形
+  { [[\c\v((aws_secret_access_key|aws_session_token|secret_access_key|secret_key|client_secret|private_key]]
+    .. [[|api_key|apikey|access_token|refresh_token|auth_token|session_token)([A-Za-z0-9_])@!["']?]]
+    .. [[([ \t]*[=:][ \t]*|[ \t]+)["']?)]] .. V, [[\1***]] },
+}
+
+--- Mask secret-looking parts (same rules as the collector's redact()).
+--- 途中で失敗したら "***" を返す（伏せる前の文字列は返さない。初回レビューの指摘 11）
+function M.redact(s)
+  if type(s) ~= "string" or s == "" then return s end
+  local ok, r = pcall(function()
+    local x = vim.fn.substitute(s, SECRET_KV, [[\1***]], "g")
+    for _, p in ipairs(SECRET_MORE) do x = vim.fn.substitute(x, p[1], p[2], "g") end
+    return vim.fn.substitute(x, SECRET_TOK, "***", "g")
+  end)
+  if ok and type(r) == "string" then return r end
+  return "***"
+end
+
+--- 残す文字列：1 行にして秘密を伏せ、n 文字で切る。空なら nil
+local function ctl_str(s, n)
+  if type(s) ~= "string" then return nil end
+  s = s:sub(1, n * 16) -- 伏せる前に大きすぎる文字列を削る（1 文字は最大 4 バイト。伏せで縮む分の余裕も見る）
+  s = M.redact(s):gsub("[\r\n\t]+", " ")
+  s = vim.trim(s)
+  if s == "" then return nil end
+  if vim.fn.strchars(s) > n then s = vim.fn.strcharpart(s, 0, n) end
+  return s
+end
+
+--- command の後ろ n 文字（秘密は伏せる）
+local function ctl_tail(s, n)
+  if type(s) ~= "string" then return nil end
+  s = vim.trim(M.redact(s:sub(-(n * 16))):gsub("[\r\n\t]+", " "))
+  if s == "" then return nil end
+  local len = vim.fn.strchars(s)
+  if len > n then s = vim.fn.strcharpart(s, len - n) end
+  return s
+end
+M._ctl_str, M._ctl_tail = ctl_str, ctl_tail
+
+-- 包みの行（rec.control）から state にそのまま渡す項目（§4.1 の control の項目のうち id・phase 以外）
+local CONTROL_KEYS = { "name", "verdict", "via", "reason", "note", "exit", "signal", "ms", "target", "cmd", "changed_input" }
+
 --- 整えた記録の共通部分をつける
 local function mk(event, ts, run_id, src, fields)
   local ev = { v = 1, ts = ts, event = event, run_id = run_id, src = src }
@@ -208,6 +274,23 @@ function M.normalize_hook(rec)
     elseif p.phase == "aborted" then
       add("pause_aborted", { pause_id = pid, agent_id = target, waited_ms = tonumber(p.waited_ms) })
     end
+    return out
+  end
+
+  -- 包み（bin/agentmap-wrap）が書いた検査 hook の 1 回（DESIGN-v0.2-controls §4.5）。これもほかの記録は作らない
+  if type(rec.control) == "table" then
+    local c = rec.control
+    local cid = type(c.id) == "string" and c.id ~= "" and c.id or nil
+    if not cid then return out end
+    local f = {
+      control_id = "w:" .. cid, kind = "hook", wrapped = true, source = "wrap", hook_event = ev,
+      agent_id = who, tool_name = rec.tool_name, tool_use_id = rec.tool_use_id,
+    }
+    for _, k in ipairs(CONTROL_KEYS) do
+      if c[k] ~= nil then f[k] = c[k] end
+    end
+    -- 知らない phase は「終わった」として渡す（知らない verdict も落とさない。state が unknown の組に入れる）
+    add(c.phase == "started" and "control_started" or "control_recorded", f)
     return out
   end
 
@@ -368,6 +451,15 @@ function M.normalize_hook(rec)
         permission_mode = type(rec.permission_mode) == "string" and rec.permission_mode or nil,
       })
     end
+  elseif ev == "PermissionDenied" then
+    -- auto モードの分類器が道具の呼び出しを止めた（§3.2。記録係が 1 行にしたもの）。transcript から読む分と
+    -- 同じ id（p:<tool_use_id>）にして 1 件にまとめる
+    local tuid = type(rec.tool_use_id) == "string" and rec.tool_use_id ~= "" and rec.tool_use_id or nil
+    add("control_recorded", {
+      control_id = "p:" .. (tuid or tostring(rec._ts)), kind = "permission", by = "auto_mode", verdict = "deny",
+      reason = type(rec.reason_head) == "string" and rec.reason_head or nil, tool_name = rec.tool_name,
+      tool_use_id = tuid, target = rec.target, agent_id = who, hook_event = ev, source = "hook",
+    })
   elseif ev == "Stop" then
     add("turn_ended", { last_head = rec.last_head })
   elseif ev == "SessionEnd" then
@@ -515,6 +607,203 @@ local function build_steps(list, marks)
   return items
 end
 
+-- ---------- transcript から制御を拾う（DESIGN-v0.2-controls §3.3）----------
+
+local RING_MAX = 8            -- 道具の呼び出しの行を何行ぶん持つか
+local RING_LINE_MAX = 65536   -- これより長い呼び出しの行は持たない
+-- 自分の記録係・包みの attachment は捨てる（記録係の話は制御ではない。包み越しの分は包みが書いている）
+local OWN_CMDS = { "agentmap-collect", "agentmap-wrap", "agentflow-collect" }
+-- agentmap 自身が JSON deny で配達する文の固定の書き出し（bin/agentmap-collect の STEER_HEAD*）
+local OWN_REASON = "[AgentMap] "
+local HOOK_ATTACH = { hook_non_blocking_error = true, hook_cancelled = true, hook_blocking_error = true }
+
+local function is_own_cmd(cmd)
+  if type(cmd) ~= "string" then return false end
+  for _, k in ipairs(OWN_CMDS) do
+    if cmd:find(k, 1, true) then return true end
+  end
+  return false
+end
+
+-- tool_result の中身を文字列に（text ブロックの並びでも受ける）
+local function tr_text(c)
+  if type(c) == "string" then return c end
+  if type(c) == "table" then
+    local parts = {}
+    for _, b in ipairs(c) do
+      if type(b) == "table" and b.type == "text" and type(b.text) == "string" then parts[#parts + 1] = b.text end
+    end
+    return table.concat(parts, "\n")
+  end
+  return ""
+end
+
+-- 本文の最初の 1 文（。/./!/? の後ろに空白か終わり。無ければ 1 行目）
+local function first_sentence(s)
+  if type(s) ~= "string" then return nil end
+  s = vim.trim(s)
+  local one = s:match("^(.-[%.!%?])%s") or s:match("^[^\n]*")
+  return one
+end
+
+--- 道具の呼び出しの輪から、tool_use_id の道具の名前と target を引く（見つからなければ nil）
+local function ring_lookup(idx, tuid)
+  if type(tuid) ~= "string" or tuid == "" then return nil end
+  for i = #(idx.tool_ring or {}), 1, -1 do
+    local line = idx.tool_ring[i]
+    if line:find(tuid, 1, true) then
+      local t = decode(line)
+      local msg = t and t.message
+      for _, b in ipairs(type(msg) == "table" and type(msg.content) == "table" and msg.content or {}) do
+        if type(b) == "table" and b.type == "tool_use" and b.id == tuid then
+          local tgt = M._tool_target and M._tool_target(b.name, b.input) or nil
+          return b.name, ctl_str(tgt, 120)
+        end
+      end
+    end
+  end
+  return nil
+end
+
+--- 拒否の行（toolDenialKind のある user の行）→ 制御 1 件（§3.3 の toolDenialKind の読み替え）
+local function denial_control(t, idx)
+  local kind = t.toolDenialKind
+  if type(kind) ~= "string" then return nil end
+  local tuid, body
+  for _, b in ipairs(type(t.message) == "table" and type(t.message.content) == "table" and t.message.content or {}) do
+    if type(b) == "table" and b.type == "tool_result" then
+      tuid = type(b.tool_use_id) == "string" and b.tool_use_id or nil
+      body = tr_text(b.content)
+      break
+    end
+  end
+  body = body or (type(t.toolUseResult) == "string" and t.toolUseResult:gsub("^Error: ", "") or "")
+  local c = { ts = t.timestamp, prompt_id = type(t.promptId) == "string" and t.promptId or nil, tool_use_id = tuid }
+  c.tool_name, c.target = ring_lookup(idx, tuid)
+  local key = tuid or (type(t.uuid) == "string" and t.uuid) or tostring(t.timestamp)
+  if kind == "automode-blocked" or kind == "automode-unavailable" or kind == "automode-parsing-error" then
+    c.kind, c.by, c.verdict = "permission", "auto_mode", "deny"
+    if kind == "automode-unavailable" then c.sub = "unavailable" end
+    if kind == "automode-parsing-error" then c.sub = "no_verdict" end
+    local _, e1 = body:find("Reason: ", 1, true)
+    local r
+    if e1 then
+      local s2 = body:find(". If you have", e1 + 1, true)
+      r = s2 and body:sub(e1 + 1, s2 - 1) or body:sub(e1 + 1)
+    end
+    c.reason = ctl_str(r, 300) or ctl_str(body, 200)
+    c.control_id = "p:" .. key
+  elseif kind == "user-rejected" then
+    c.kind, c.by, c.verdict = "permission", "user", "deny"
+    c.reason = ctl_str(type(t.userFeedback) == "string" and t.userFeedback or nil, 300) or ctl_str(first_sentence(body), 200)
+    if t.toolDenialBeforeRun == true then c.sub = "before_run" end
+    c.control_id = "p:" .. key
+  elseif kind == "cancelled" then
+    c.kind, c.by, c.verdict = "permission", "user", "cancelled"
+    c.control_id = "p:" .. key
+  elseif kind == "permission-rule" then
+    local ev, rest = body:match("^(%w+):[%w_%-]+ hook error: (.*)$")
+    if not ev then ev, rest = body:match("^(%w+):[%w_%-]+ hook error: (.*)") end
+    if ev then
+      -- 検査 hook の拒否（C1〜C3。Claude Code はこれも permission-rule にする。本文の決まった書き出しで見分ける）
+      -- agentmap 自身の配達（steer.mode / steer.handback = "deny"）は理由が固定の "[AgentMap] " で始まる。
+      -- 修正指示は state の fix で数えるので、ここでは捨てる（初回レビューの指摘 4）
+      if rest:sub(1, #OWN_REASON) == OWN_REASON then return nil end
+      local cmd, after = rest:match("^%[(.-)%]: (.*)$")
+      if not cmd then cmd, after = rest:match("^%[(.-)%]: (.*)") end
+      -- exit 2 の答えは [...] に登録した command が出る。包み越し（agentmap-wrap）は包みの行と .cnt が正本、
+      -- 記録係（agentmap-collect）は agentmap 自身の配達なので、attachment と同じく捨てる（指摘 3・4）。
+      -- 既知の限界: 包み越しの JSON deny は command が出ないので、ここでは見分けられない。包みの行がある間は
+      -- state の shadowed が隠すが、包みが 200 行の上限（§5）を超えた後は「包んでいない hook」として 1 件ずつ
+      -- 二重に数えうる（§3.3 は transcript の文から推測しない決まりなので、理由の文の一致では寄せない）
+      if cmd and is_own_cmd(cmd) then return nil end
+      c.kind, c.wrapped, c.verdict, c.via, c.hook_event = "hook", false, "block", "transcript", ev
+      if cmd then
+        c.cmd = ctl_tail(cmd, 120)
+        c.reason = ctl_str(after, 300)
+      else
+        c.reason = ctl_str(rest, 300)
+      end
+      c.control_id = "h:" .. key
+    else
+      c.kind, c.by, c.verdict = "permission", "rule", "deny"
+      c.reason = ctl_str(body, 200)
+      c.control_id = "p:" .. key
+    end
+  else
+    c.kind, c.by, c.verdict = "permission", "other", "deny"
+    c.sub = ctl_str(kind, 40)
+    c.reason = ctl_str(body, 200)
+    c.control_id = "p:" .. key
+  end
+  return c
+end
+
+--- hook の attachment の行 → 制御 1 件（§3.3 の attachment の読み替え）。自分の記録係・包みの分は nil
+local function attachment_control(t, idx)
+  local att = type(t.attachment) == "table" and t.attachment or nil
+  if not att or not HOOK_ATTACH[att.type] then return nil end
+  local be = type(att.blockingError) == "table" and att.blockingError or {}
+  local cmd = type(att.command) == "string" and att.command or (type(be.command) == "string" and be.command or nil)
+  if is_own_cmd(cmd) then return nil end
+  local hev = type(att.hookEvent) == "string" and att.hookEvent or nil
+  local c = {
+    kind = "hook", wrapped = false, via = "transcript", hook_event = hev, ts = t.timestamp,
+    prompt_id = type(t.promptId) == "string" and t.promptId or nil, cmd = ctl_tail(cmd, 120),
+    control_id = "h:" .. tostring(t.uuid or t.timestamp),
+  }
+  -- 道具の合図の hook だけ tool_use_id を持つ（Stop などの toolUseID は道具の呼び出しではない）
+  local tuid = type(att.toolUseID) == "string" and att.toolUseID or nil
+  if tuid and hev and (hev:find("Tool", 1, true) or hev:find("Permission", 1, true)) then
+    c.tool_use_id = tuid
+    c.tool_name, c.target = ring_lookup(idx, tuid)
+    if not c.tool_name and type(att.hookName) == "string" then c.tool_name = att.hookName:match("^[%w]+:(.+)$") end
+  end
+  if att.type == "hook_non_blocking_error" then
+    c.verdict = "error"
+    c.reason = ctl_str(att.stderr, 300)
+    c.exit = tonumber(att.exitCode)
+    c.ms = tonumber(att.durationMs)
+  elseif att.type == "hook_cancelled" then
+    c.verdict = "aborted"
+    c.ms = tonumber(att.durationMs)
+    c.timeout_ms = tonumber(att.timeoutMs)
+  else -- hook_blocking_error
+    c.verdict = "block"
+    c.reason = ctl_str(be.blockingError, 300)
+  end
+  return c
+end
+
+--- 1 行を見て、制御なら idx.controls に足す（目印を含む行だけ decode する）
+local function scan_control_line(line, idx)
+  if line:find('"type":"assistant"', 1, true) and line:find('"tool_use"', 1, true) then
+    -- decode しない。行の文字列そのものを輪に持つ（拒否の行が来たときだけ引く）
+    if #line <= RING_LINE_MAX then
+      local ring = idx.tool_ring
+      ring[#ring + 1] = line
+      if #ring > RING_MAX then table.remove(ring, 1) end
+    end
+    return
+  end
+  if line:find('"toolDenialKind"', 1, true) then
+    local t = decode(line)
+    if t and t.type == "user" then
+      local c = denial_control(t, idx)
+      if c then idx.controls[#idx.controls + 1] = c end
+    end
+    return
+  end
+  if line:find('"type":"attachment"', 1, true) and line:find('"hook_', 1, true) then
+    local t = decode(line)
+    if t and t.type == "attachment" then
+      local c = attachment_control(t, idx)
+      if c then idx.controls[#idx.controls + 1] = c end
+    end
+  end
+end
+M._scan_control_line = scan_control_line
+
 --- Incrementally read the step list ("## Steps" / "## 手順") and step marks ("Step N done" / "手順 N 完了")
 --- from one agent's own transcript (assistant text blocks only).
 --- 手順表と済んだ印を、その Agent 自身の transcript の増えた分だけ読む（DESIGN-v0.2 §2.1 B）
@@ -525,16 +814,26 @@ end
 ---   20 MB を超えたら、それより先は読まない（idx.truncated = true）
 ---   ついでに、先頭 256 KB の中の user 行（isMeta）に SubagentHandback の固定文があれば idx.handback = true
 ---   （報告を SubagentHandback で返す子の印①。DESIGN-v0.1.2-handback §3.1。その文を含む行だけ decode する）
+---   同じ走査で制御（権限の拒否・包んでいない hook の拒否／失敗／時間切れ。DESIGN-v0.2-controls §3.3）も拾い、
+---   idx.controls に足す（呼び出し側が取り出したら空にする）。opts.controls == false なら拾わない。
+---   idx.tool_ring = 直近の道具の呼び出しの行（decode しない文字列。拒否の行が来たときだけ引く）
+---@param opts? { controls?: boolean }
 ---@return table idx
-function M.agent_steps(path, idx)
+function M.agent_steps(path, idx, opts)
   idx = idx or { off = 0 }
   idx.off = idx.off or 0
   idx.marks = idx.marks or {}
   idx.items = idx.items or {}
+  local ctl = not (opts and opts.controls == false)
+  if ctl then
+    idx.controls = idx.controls or {}
+    idx.tool_ring = idx.tool_ring or {}
+  end
   local st = type(path) == "string" and uv.fs_stat(path)
   if not st then return idx end
   if st.size < idx.off then -- 作り直された
     idx.off, idx.list, idx.marks, idx.items, idx.listed_at, idx.truncated, idx.handback = 0, nil, {}, {}, nil, nil, nil
+    if ctl then idx.tool_ring = {} end
   end
   if idx.off >= STEPS_MAX_BYTES then
     if st.size > idx.off then idx.truncated = true end
@@ -554,6 +853,7 @@ function M.agent_steps(path, idx)
     if not nl then break end -- 書きかけの最後の行は次回
     if nl > pos then
       local line = data:sub(pos, nl - 1)
+      if ctl then scan_control_line(line, idx) end
       if not idx.handback and idx.off + pos <= HANDBACK_SCAN_BYTES and line:find(HANDBACK_REMINDER, 1, true)
           and line:find('"type":"user"', 1, true) then
         local t = decode(line)

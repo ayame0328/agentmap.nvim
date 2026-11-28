@@ -43,7 +43,12 @@ local VIEWS = {
   transcript = "agentmap.views.transcript",
   diff = "agentmap.views.diff",
   check = "agentmap.views.check", -- HUMAN CHECK（AskUserQuestion）の詳細
+  -- 制御（DESIGN-v0.2-controls §6.3）。3 つとも同じモジュール（links も共通）
+  controls = "agentmap.views.controls", -- 1 つの箱の一覧（c）
+  controls_run = "agentmap.views.controls", -- run 全体（C）
+  control = "agentmap.views.controls", -- 1 件（一覧で Enter）
 }
+local CONTROL_KINDS = { controls = true, controls_run = true, control = true }
 
 local function is_check(id) return type(id) == "string" and id:sub(1, 6) == "check:" end
 
@@ -380,6 +385,17 @@ local function create_map_buf(run_id)
       if valid_buf(M.buf) then pcall(M.refresh, { aux = false }) end
     end,
   })
+  -- 窓の境を動かしたら並び直す（DESIGN-v0.2-vertical §5.3）。図に使う幅が前回と違うときだけ描き直す。
+  -- 詳細の窓を開いて図の窓が狭まっても、詳細の幅を足した値は同じなので組み替わらない
+  vim.api.nvim_create_autocmd("WinResized", {
+    group = grp,
+    callback = function()
+      if not valid_buf(M.buf) or not M.run then return end
+      local win = map_win()
+      if not win then return end
+      if M.map_width(win) ~= M.view.width then pcall(M.refresh, { aux = false }) end
+    end,
+  })
   return b
 end
 
@@ -403,7 +419,7 @@ function M.open_map(run, flow_id)
   M.flow_id = flow_id
   M.flow_state = nil
   if not same then
-    M.view = { root = "ROOT", collapsed = {}, mode = M.view.mode }
+    M.view = { root = "ROOT", collapsed = {}, mode = M.view.mode, direction = M.view.direction }
     M.nav = {}
     M.cache = nil
     M.close_aux() -- 別の run・別の指示に切り替えるとき、前の詳細画面を残さない
@@ -411,6 +427,7 @@ function M.open_map(run, flow_id)
     M.steer_expanded = {}
     M._seed_expired()
     M._seed_pauses()
+    M._seed_controls()
   end
 
   if not valid_buf(M.buf) then
@@ -448,6 +465,8 @@ function M.open_map(run, flow_id)
   })
   if not M.cache then M._place = "ROOT" end
   M.refresh({ aux = false })
+  -- 終わった run を後から開いたとき、まだ読んでいない箱の transcript を 1 箱ずつ読む（§3.3）
+  M.scan_controls()
   return M.buf
 end
 
@@ -457,7 +476,7 @@ function M.set_flow(flow_id)
   if flow_id == M.flow_id then return end
   M.flow_id = flow_id
   M.flow_state = nil
-  M.view = { root = "ROOT", collapsed = {}, mode = M.view.mode }
+  M.view = { root = "ROOT", collapsed = {}, mode = M.view.mode, direction = M.view.direction }
   M.cache = nil
   M._place = "ROOT"
   anim.reset()
@@ -494,6 +513,35 @@ local function cursor_to(win, id)
   return true
 end
 
+--- Width the map is laid out for (view.width), given the map window `win` (nil when not shown).
+---   open = "tab": the map window's width minus 1 (DESIGN-v0.2-vertical §5.3). When the tab's only
+---   non-floating windows are the map and the detail window, the detail window and its 1-column border
+---   are added, so a tab holding only the map, or the map and the detail window, gives
+---   vim.o.columns - 1 as before (opening the detail does not re-lay the map). With other windows in the
+---   tab (a terminal, say) the detail is not added, so the map stays inside its own window.
+---   Other `open` values: window width - 1.
+---@param win? integer
+---@return integer
+function M.map_width(win)
+  local cfg = graph.util.config()
+  if not (win and valid_win(win)) then
+    return (cfg.open or "tab") == "tab" and (vim.o.columns - 1) or 120
+  end
+  local w = vim.api.nvim_win_get_width(win)
+  if (cfg.open or "tab") == "tab" and valid_win(M.aux_win) and M.aux_win ~= win then
+    local tab = vim.api.nvim_win_get_tabpage(win)
+    if vim.api.nvim_win_get_tabpage(M.aux_win) == tab then
+      -- 浮き窓を除いて、タブにあるのが図と詳細の 2 つだけのときに限り詳細の幅を足す
+      local n = 0
+      for _, x in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        if vim.api.nvim_win_get_config(x).relative == "" then n = n + 1 end
+      end
+      if n == 2 then w = w + vim.api.nvim_win_get_width(M.aux_win) + 1 end
+    end
+  end
+  return w - 1
+end
+
 --- Redraw the map. opts.reload re-reads the files; opts.aux = false leaves the side view alone.
 -- 図を描き直す。opts.reload = ファイルを読み直す、opts.aux = false で補助画面は触らない
 function M.refresh(opts)
@@ -514,12 +562,7 @@ function M.refresh(opts)
     local pos = vim.api.nvim_win_get_cursor(win)
     keep = renderer.node_at(M.cache, pos[1], pos[2])
   end
-  local cfg = graph.util.config()
-  if (cfg.open or "tab") == "tab" then
-    M.view.width = vim.o.columns - 1
-  else
-    M.view.width = win and (vim.api.nvim_win_get_width(win) - 1) or 120
-  end
+  M.view.width = M.map_width(win)
   -- 進み具合（%）の計算に使うもの（graph が progress.compute に渡す）
   M.view.now = M.clock()
   M.view.progress = M.progress_cfg()
@@ -544,11 +587,21 @@ function M.refresh(opts)
         if not cursor_to(win, want) and want ~= "ROOT" then cursor_to(win, "ROOT") end
       end
     end
+    -- 図が窓に収まるなら左端を見せる。横向きの広い図で Neovim が横にずらした分は、縦に戻したり窓が
+    -- 広がったりして図が収まっても残るため（見出しの凡例は窓より広くてよいので、比べるのは図の幅）。
+    -- 図が窓より広いときは、利用者の横スクロールを邪魔しないよう触らない
+    if M.layout and type(M.layout.width) == "number" and M.layout.width <= vim.api.nvim_win_get_width(win) then
+      vim.api.nvim_win_call(win, function()
+        if vim.fn.winsaveview().leftcol ~= 0 then vim.fn.winrestview({ leftcol = 0 }) end
+      end)
+    end
   end
   -- 補助画面が詳細なら、新しい状態で作り直す
   if opts.aux ~= false and valid_win(M.aux_win) then
     local top = M.nav[#M.nav]
-    if top and (top.kind == "detail" or top.kind == "check") then M._show(top, { keep_cursor = true }) end
+    if top and (top.kind == "detail" or top.kind == "check" or CONTROL_KINDS[top.kind]) then
+      M._show(top, { keep_cursor = true })
+    end
   end
 end
 
@@ -593,19 +646,52 @@ local function aux_buf(kind, id)
   return b
 end
 
+--- Narrowest map window that still shows one column of the top-to-bottom map:
+--- a box with its border (box_w + 2), the rail of a wrapped stage (2) and the column view.width leaves (1).
+---@return integer
+function M.min_map_width()
+  local cfg = graph.util.config()
+  return (tonumber(cfg.box_w) or 26) + 2 + 2 + 1
+end
+
+-- 浮き窓を除いた窓の数
+local function tiled_count(tab)
+  local n = 0
+  for _, x in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if vim.api.nvim_win_get_config(x).relative == "" then n = n + 1 end
+  end
+  return n
+end
+
 local function ensure_aux(buf, kind)
   if valid_win(M.aux_win) then
     vim.api.nvim_win_set_buf(M.aux_win, buf)
   else
-    local mw = map_win() or vim.api.nvim_get_current_win()
+    local mw = map_win()
+    -- 端末などほかの窓と並べているときは、図の窓の幅を覚えて閉じるときに戻す（close_aux）。
+    -- タブに図しか無いときは覚えない（図と詳細だけのタブの動きは今のまま）
+    local keep = nil
+    if mw and tiled_count(vim.api.nvim_win_get_tabpage(mw)) >= 2 then
+      keep = { win = mw, width = vim.api.nvim_win_get_width(mw) }
+    end
+    mw = mw or vim.api.nvim_get_current_win()
     local cfg = graph.util.config()
     local width = math.max(40, math.floor(vim.o.columns * (cfg.aux_width or 0.45)))
     M.aux_win = vim.api.nvim_open_win(buf, true, { split = "right", win = mw, width = width })
+    if keep then
+      -- 開いた間も縦向きの図が 1 列は見えるように（noequalalways だと図の窓が 1 桁まで潰れる）。
+      -- 足りない分は右隣（詳細）から、それでも足りなければ左隣からもらう。画面が狭ければできる範囲で
+      local min = M.min_map_width()
+      if vim.api.nvim_win_get_width(keep.win) < min then pcall(vim.api.nvim_win_set_width, keep.win, min) end
+      keep.after = vim.api.nvim_win_get_width(keep.win)
+    end
+    M._aux_keep = keep
   end
   vim.api.nvim_set_current_win(M.aux_win)
   set_win_opts(M.aux_win, {
     wrap = kind ~= "diff", number = false, relativenumber = false, signcolumn = "no",
-    list = false, foldcolumn = "0", spell = false, cursorline = kind == "detail" or kind == "check",
+    list = false, foldcolumn = "0", spell = false,
+    cursorline = kind == "detail" or kind == "check" or CONTROL_KINDS[kind] == true,
   })
 end
 
@@ -613,6 +699,7 @@ end
 -- nav の1項目を表示（積み重ねは変えない）
 function M._show(entry, opts)
   opts = opts or {}
+  if CONTROL_KINDS[entry.kind] then return M._show_controls(entry, opts) end
   local a
   if entry.kind == "check" then
     a = check_of(entry.id)
@@ -740,6 +827,16 @@ function M.follow_link()
   local links = mod and mod.links and mod.links[b] or {}
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local id = links[row]
+  if type(id) == "table" then
+    -- 制御の画面の行（views/controls.lua の links）：1 件 / 箱
+    if id.kind == "control" then
+      M.open_control(id.id)
+    elseif id.kind == "agent" then
+      -- run 全体の「跳ね返された箱」の行はその箱の一覧、1 件の画面の「箱」の行はその箱の詳細
+      if kind == "controls_run" then M.controls(id.id) else open_view("detail", id.id) end
+    end
+    return
+  end
   if type(id) == "string" and id:sub(1, 6) == "steer:" then
     -- 修正指示の行：本文全体を開く・閉じる（画面を作り直し、カーソルはその行のまま）
     local sid = id:sub(7)
@@ -775,10 +872,23 @@ end
 
 --- Close the side window.
 function M.close_aux()
+  local keep = M._aux_keep
+  M._aux_keep = nil
   if valid_win(M.aux_win) then
     local wins = vim.api.nvim_tabpage_list_wins(vim.api.nvim_win_get_tabpage(M.aux_win))
     if #wins > 1 then
+      -- 開いたときに覚えた幅へ戻す。開いている間に図の窓の幅が変わっていたら（利用者が境を動かした）、
+      -- 閉じる直前の幅を保つ（閉じると equalalways で並べ直されるので、それも防ぐ）
+      local mw, want = nil, nil
+      if keep and valid_win(keep.win) and keep.win ~= M.aux_win and vim.api.nvim_win_get_buf(keep.win) == M.buf then
+        mw = keep.win
+        local now = vim.api.nvim_win_get_width(mw)
+        want = now == keep.after and keep.width or now
+      end
       pcall(vim.api.nvim_win_close, M.aux_win, true)
+      if mw and valid_win(mw) and vim.api.nvim_win_get_width(mw) ~= want then
+        pcall(vim.api.nvim_win_set_width, mw, want)
+      end
     elseif valid_buf(M.buf) then
       vim.api.nvim_win_set_buf(M.aux_win, M.buf)
       M.win = M.aux_win
@@ -867,6 +977,25 @@ function M.toggle_mode()
   M.view.mode = cur == "box" and "tree" or "box"
   M.refresh({ aux = false })
   notify(M.view.mode == "box" and t("ui.mode_box") or t("ui.mode_tree"))
+end
+
+--- Switch the map's flow direction: left to right <-> top to bottom (DESIGN-v0.2-vertical §5.4).
+--- On the map: the opposite of the direction drawn now. On the list: the direction chosen before
+--- (default "down"). Either way view.mode becomes "box", so the map stays a map even when it does not fit.
+-- V：横 ↔ 縦
+function M.toggle_direction()
+  local L = M.layout
+  local dir
+  if L and L.mode == "box" then
+    -- dir の無い layout は横向きしか描けなかった版の物（graph.layout の戻り値。§8.5）
+    dir = (L.dir or "right") == "down" and "right" or "down"
+  else
+    dir = M.view.direction or "down"
+  end
+  M.view.direction = dir
+  M.view.mode = "box"
+  M.refresh({ aux = false })
+  notify(dir == "down" and t("ui.dir_down") or t("ui.dir_right"))
 end
 
 -- n / p：次・前の箱へ
@@ -1120,6 +1249,8 @@ function M.tick()
     local ok, changed = pcall(ev.poll_steps, M.run)
     if ok and changed and ev.enrich then pcall(ev.enrich, M.run) end
   end
+  -- 跳ね返されたときの知らせ（.cnt と transcript は poll_steps が読む。§6.5）
+  pcall(M.notify_controls)
   M.sweep_steers()
   M.sweep_pauses()
   M.refresh({ aux = false })
@@ -2696,6 +2827,301 @@ function M.sweep_pauses()
   end
   pcall(M.notify_pauses)
   return changed
+end
+
+
+-- ------------------------------------------------------------
+-- 制御（DESIGN-v0.2-controls §6.3〜§6.5・§3.3）
+--   c：箱の一覧、C：run 全体、一覧で Enter：1 件、f：絞り込み。
+--   終わった run を後から開いたときは、transcript を 1 箱ずつ（200 ms おき）読む。
+--   跳ね返されたら知らせる（controls.notify。5 秒に 1 回まで）。
+-- ------------------------------------------------------------
+local CTL_NOTIFY_GAP = 5 -- 知らせの間隔（秒）
+local CTL_SCAN_MS = 200 -- 終わった箱の transcript を読む間隔
+
+--- The effective controls settings: { enabled, transcript, notify = "bounce"|"all"|false }.
+function M.controls_cfg()
+  local c = graph.util.config().controls
+  if c == false then return { enabled = false, transcript = false, notify = false } end
+  if type(c) ~= "table" then c = {} end
+  local en = c.enabled ~= false
+  local n = c.notify
+  if n == nil then n = "bounce" end
+  if n ~= "bounce" and n ~= "all" then n = false end
+  return { enabled = en, transcript = en and c.transcript ~= false, notify = en and n or false }
+end
+
+local function ctl_view() return try_require("agentmap.views.controls") end
+
+-- 制御の画面を 1 つ積んで出す（図から開いたときは戻り先を積み直す）
+local function open_ctl(entry)
+  if not M.run then M.open_map() end
+  if not M.run then return false end
+  if not map_win() then M.open_map(M.run) end
+  if vim.api.nvim_get_current_buf() == M.buf or not valid_win(M.aux_win) then M.nav = {} end
+  local top = M.nav[#M.nav]
+  if top and top.kind == entry.kind and top.id == entry.id then
+    entry = top
+  else
+    table.insert(M.nav, entry)
+  end
+  return M._show(entry)
+end
+
+--- Open the controls list of the box `id` (c). A gate opens its agent's list, a HUMAN CHECK the list of the
+--- agent its box belongs to.
+function M.controls(id)
+  if not M.controls_cfg().enabled then
+    notify(t("ui.controls_off"))
+    return false
+  end
+  if not id then
+    notify(t("keymaps.no_agent_at_cursor"))
+    return false
+  end
+  if not M.run then M.open_map() end
+  if not M.run then return false end
+  if id == "UNKNOWN_PARENT" then
+    notify(t("ui.unknown_parent_info"))
+    return false
+  end
+  if id == "START" or id == "END" or id:sub(1, 6) == "stage:" then
+    notify(t("ui.pseudo_info"))
+    return false
+  end
+  local aid = M.resolve_agent(id)
+  if not aid or not agent_of(aid) then
+    notify(t("ui.agent_not_found", { id = tostring(aid or id) }), vim.log.levels.WARN)
+    return false
+  end
+  local ok = open_ctl({ kind = "controls", id = aid })
+  M.scan_controls()
+  return ok
+end
+
+--- Open the controls of the whole run (C).
+function M.controls_run()
+  if not M.controls_cfg().enabled then
+    notify(t("ui.controls_off"))
+    return false
+  end
+  if not M.run then M.open_map() end
+  if not M.run then return false end
+  -- 開いたときは settings.json の hook の一覧を読み直す（描き直しの間は更新日時が変わったときだけ）
+  local cv = ctl_view()
+  if cv and cv.foreign_reset then cv.foreign_reset() end
+  local ok = open_ctl({ kind = "controls_run", id = "run" })
+  M.scan_controls()
+  return ok
+end
+
+--- Open one control (Enter on a row of a controls list).
+function M.open_control(cid)
+  if not cid then return false end
+  return open_ctl({ kind = "control", id = cid })
+end
+
+--- f in a controls list: cycle the filter all → bounced → no verdict. Returns the new filter.
+function M.controls_filter()
+  local b = vim.api.nvim_get_current_buf()
+  local mod = ctl_view()
+  if not mod or vim.b[b].agentmap_kind ~= "controls" then return nil end
+  mod.filters[b] = mod.next_filter(mod.filters[b] or "all")
+  local top = M.nav[#M.nav]
+  if top and top.kind == "controls" then M._show(top, { keep_cursor = true }) end
+  return mod.filters[b]
+end
+
+--- Show a controls entry (kind controls / controls_run / control) in the side window.
+function M._show_controls(entry, opts)
+  opts = opts or {}
+  local mod = ctl_view()
+  if not mod then return false end
+  local s = state()
+  local agent
+  if entry.kind == "controls" then
+    if not agent_of(entry.id) then
+      notify(t("ui.agent_not_found", { id = tostring(entry.id) }), vim.log.levels.WARN)
+      return false
+    end
+    agent = entry.id
+  elseif entry.kind == "control" then
+    local c = mod.by_id(s, entry.id) or (M.run and mod.by_id(M.run.state, entry.id))
+    agent = c and (c.agent_id or "ROOT") or nil
+  end
+  local b = aux_buf(entry.kind, entry.id)
+  -- t / d / w / a / s / x / c が向かう Agent（run 全体の画面には無い）
+  vim.b[b].agentmap_id = agent
+  local back_to = vim.api.nvim_get_current_win()
+  ensure_aux(b, entry.kind)
+  local o = { width = vim.api.nvim_win_get_width(M.aux_win) - 1, now = M.clock() }
+  -- 見せている流れの状態を渡す（ROOT の数はその流れの分、番号は流れの中の番号）
+  local run = setmetatable({ state = s }, { __index = M.run })
+  if entry.kind == "controls" then
+    mod.open_box(run, entry.id, b, o)
+  elseif entry.kind == "controls_run" then
+    o.cwd = M.run and M.run.state and M.run.state.cwd or nil
+    mod.open_run(run, b, o)
+  else
+    -- agentmap 自身の分（a:…）は流れの写しに無いことがあるので、無ければ run 全体から引く
+    if not mod.by_id(s, entry.id) and M.run then run = M.run end
+    mod.open_item(run, entry.id, b, o)
+  end
+  if opts.keep_cursor then
+    if valid_win(back_to) then vim.api.nvim_set_current_win(back_to) end
+    return true
+  end
+  pcall(vim.api.nvim_win_set_cursor, M.aux_win, { 1, 0 })
+  return true
+end
+
+-- 終わった箱の transcript を読む繰り返し（run ごとに 1 本だけ）
+local scan_token = 0
+local scanning = nil -- 読んでいる run（同じ run で 2 本目を始めない）
+
+local function first_unscanned(s)
+  for _, id in ipairs(type(s) == "table" and s.order or {}) do
+    if state_mod.ctl_needs_scan and state_mod.ctl_needs_scan(s.agents[id]) then return id end
+  end
+  return nil
+end
+
+--- Read the transcripts of ended boxes not read yet for controls (events.scan_controls), one box every
+--- 200 ms until none is left, redrawing after each. Nothing when controls.transcript is off.
+---@return boolean started (or already running)
+function M.scan_controls()
+  if not M.run or not M.run.state then return false end
+  if not M.controls_cfg().transcript then return false end
+  local ev = try_require("agentmap.events")
+  if not ev or type(ev.scan_controls) ~= "function" or type(state_mod.controls_unscanned) ~= "function" then
+    return false
+  end
+  local left = tonumber(state_mod.controls_unscanned(M.run.state)) or 0
+  if left <= 0 then return false end
+  if scanning == M.run then return true end
+  scan_token = scan_token + 1
+  local my, run = scan_token, M.run
+  scanning = run
+  -- 読み終えた印が付かない箱があっても回り続けないように、最初の残りの数＋2 回で打ち切る
+  local budget = left + 2
+  local function step()
+    if my ~= scan_token or M.run ~= run then
+      if scanning == run then scanning = nil end
+      return
+    end
+    budget = budget - 1
+    local box = first_unscanned(run.state)
+    local ok, n = pcall(ev.scan_controls, run)
+    -- 後から読んだ箱の分は「開いた時点で既にあった分」なので知らせない
+    if box then pcall(M._seed_controls, box) end
+    pcall(M.refresh)
+    if ok and type(n) == "number" and n > 0 and budget > 0 and M.controls_cfg().transcript then
+      vim.defer_fn(step, CTL_SCAN_MS)
+    else
+      scanning = nil
+    end
+  end
+  vim.defer_fn(step, 0)
+  return true
+end
+
+-- 跳ね返しの知らせ。run（流れの写しではなく run 全体）の箱ごと・制御ごとの数を覚えておき、増えた分を知らせる
+local ctl_seen = {} -- { [sid] = { primed, rows = { [box] = { [key] = row } }, last, queue = { n, e }, timer } }
+
+local function ctl_snapshot(s)
+  local out = {}
+  if type(state_mod.control_totals) ~= "function" or type(state_mod.control_summary) ~= "function" then return out end
+  local ok, tot = pcall(state_mod.control_totals, s)
+  if not ok or type(tot) ~= "table" then return out end
+  for _, bx in ipairs(type(tot.boxes) == "table" and tot.boxes or {}) do
+    local ok2, sum = pcall(state_mod.control_summary, s, bx.id)
+    if ok2 and type(sum) == "table" then
+      local rows = {}
+      for _, r in ipairs(type(sum.rows) == "table" and sum.rows or {}) do
+        if r.key ~= nil then rows[r.key] = r end
+      end
+      out[bx.id] = rows
+    end
+  end
+  return out
+end
+
+--- Remember the current counts so they are not notified (box = only that box; nil = the whole run).
+--- Called when a run is opened and after an ended box's transcript was read later.
+function M._seed_controls(box)
+  local sid = M.run and M.run.sid
+  if not sid then return end
+  local snap = ctl_snapshot(M.run.state)
+  local st = ctl_seen[sid]
+  if box and st then
+    st.rows[box] = snap[box]
+    return
+  end
+  ctl_seen[sid] = { primed = false, rows = snap, queue = { n = 0 } }
+end
+
+--- Notify (controls.notify = "bounce": bounces only, "all": also no-verdict) the controls that were added since
+--- the last call, at most once every 5 seconds; what comes in between is folded into the next notice as
+--- "(+n more)". AgentMap's own gate / steer Fix is the user's own action and is not notified. The first call
+--- after opening a run only takes the counts in (the first read of the transcripts finds older events).
+---@return integer number of notices (0 or 1)
+function M.notify_controls()
+  local sid = M.run and M.run.sid
+  if not sid or not M.run.state then return 0 end
+  local st = ctl_seen[sid]
+  if not st or not st.primed then
+    M._seed_controls()
+    ctl_seen[sid].primed = true
+    return 0
+  end
+  local cfg = M.controls_cfg()
+  local snap = ctl_snapshot(M.run.state)
+  for box, rows in pairs(snap) do
+    local before = st.rows[box] or {}
+    for key, r in pairs(rows) do
+      local o = before[key] or {}
+      if r.kind ~= "agentmap" then
+        local db = (tonumber(r.block) or 0) - (tonumber(o.block) or 0)
+        local du = (tonumber(r.unknown) or 0) - (tonumber(o.unknown) or 0)
+        if db > 0 and cfg.notify then
+          st.queue.n = st.queue.n + db
+          st.queue.e = { box = box, row = r, class = "block" }
+        end
+        if du > 0 and cfg.notify == "all" then
+          st.queue.n = st.queue.n + du
+          st.queue.e = { box = box, row = r, class = "unknown" }
+        end
+      end
+    end
+  end
+  st.rows = snap
+  if not cfg.notify then st.queue = { n = 0 } return 0 end
+  if st.queue.n <= 0 or not st.queue.e then return 0 end
+  local now = M.clock()
+  if st.last and now - st.last < CTL_NOTIFY_GAP then
+    -- 間隔が空くのを待って、まとめて 1 回（その間に何も起きなくても出す）
+    if not st.timer then
+      st.timer = true
+      vim.defer_fn(function()
+        st.timer = nil
+        if M.run and M.run.sid == sid then pcall(M.notify_controls) end
+      end, math.max(0, (st.last + CTL_NOTIFY_GAP - now) * 1000) + 50)
+    end
+    return 0
+  end
+  local e, more = st.queue.e, st.queue.n - 1
+  st.queue = { n = 0 }
+  st.last = now
+  local mod = ctl_view()
+  local who = mod and mod.short_name(e.row) or tostring(e.row.name or "?")
+  local reason = e.row.last_reason
+  reason = (type(reason) == "string" and reason:match("%S")) and graph.util.truncate(graph.util.oneline(reason), 80)
+    or t("detail.controls_no_reason")
+  local msg = t(e.class == "block" and "ui.controls_bounced" or "ui.controls_unchecked",
+    { label = label_of(e.box), who = who, reason = reason })
+  if more > 0 then msg = msg .. t("ui.controls_more", { n = more }) end
+  vim.notify(msg, e.class == "block" and vim.log.levels.WARN or vim.log.levels.INFO)
+  return 1
 end
 
 return M

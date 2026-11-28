@@ -370,7 +370,7 @@ do
     listed_at = "2026-10-04T09:00:30.000Z", items = { { n = 1, text = "root step" } } } }))
   ok(state.flow_view(s, P1).agents.ROOT.steps ~= nil, "flow_view: ROOT steps listed in flow 1 shown in flow 1")
   eq(state.flow_view(s, P2).agents.ROOT.steps, nil, "flow_view: … and not in flow 2")
-  eq(state.SV, 12, "SV = 12")
+  eq(state.SV, 13, "SV = 13")
 end
 
 -- ---------- 11) 修正指示（steer。DESIGN-v0.2-steer §5.2） ----------
@@ -749,7 +749,7 @@ do
   eq(v2.agents.ROOT.pause, nil, "… but it is not ROOT's live pause")
   eq(state.pause_of(v2, "ROOT"), nil, "pause_of(ROOT) in flow 2 = nil")
   eq(s.pauses[A .. "-10"].owner_id, nil, "flow_view does not change the original")
-  eq(state.SV, 12, "SV = 12")
+  eq(state.SV, 13, "SV = 13")
 end
 
 -- ---------- 14) 親経由の修正指示（relay）と、終わった子の再開（DESIGN-v0.1.2-steer2 §6.4、E3c） ----------
@@ -873,7 +873,7 @@ do
   state.apply(s, U("steer_delivered", "01:30", { steer_id = R5, agent_id = CH, via = "terminal" }))
   state.apply(s, U("run_prompt", "01:31", { prompt_id = "pX", prompt_head = RL5:sub(1, 200), src = "hook" }))
   eq(s.steers[R5].confirmed_at, "2026-10-06T09:01:31.000Z", "relay READ by the typed line's head (prompt_head cut at 200)")
-  eq(state.SV, 12, "SV = 12")
+  eq(state.SV, 13, "SV = 13")
 end
 
 -- ---------- 15) 報告を SubagentHandback で返す子（DESIGN-v0.1.2-handback §3.7・§4.4） ----------
@@ -1004,7 +1004,273 @@ do
   state.apply(s2, U("steer_expired", "00:30.000", { steer_id = K3, reason = "agent_finished", skip_reason = "handback" }))
   eq(s2.steers[K3].status .. "/" .. s2.steers[K3].end_reason .. "/" .. tostring(s2.steers[K3].skip_reason),
     "EXPIRED/agent_finished/handback", "steer_expired keeps reason agent_finished and skip_reason handback")
-  eq(state.SV, 12, "SV = 12")
+  eq(state.SV, 13, "SV = 13")
+end
+
+-- ---------- 16) 制御（DESIGN-v0.2-controls §4.5・§4.6・§3.4） ----------
+print("[16] controls")
+do
+  local function eq(a, b, msg) -- この節は表どうしを比べるので中身で比べる
+    local same = vim.deep_equal(a, b)
+    ok(same, msg .. (same and "" or ("  (got " .. vim.inspect(a) .. ", want " .. vim.inspect(b) .. ")")))
+  end
+  eq(state.SV, 13, "SV = 13")
+  local A1 = "a1"
+  local function U(event, ts, f)
+    local e = { v = 1, event = event, ts = "2026-11-28T05:" .. ts .. "Z", src = "hook" }
+    for k, v in pairs(f or {}) do e[k] = v end
+    return e
+  end
+  local function base()
+    local s = state.new("ctl")
+    state.apply(s, U("run_prompt", "00:00.000", { prompt_id = "p1", prompt_head = "first" }))
+    state.apply(s, U("agent_started", "00:01.000", { agent_id = A1, prompt_id = "p1" }))
+    return s
+  end
+  local function W(ts, f) -- 包みの行（provider を通す）
+    local rec = { session_id = "s1", hook_event_name = f.ev or "PreToolUse", prompt_id = f.pid or "p1", agent_id = f.agent,
+      tool_name = f.tool or "Bash", tool_use_id = f.tuid, _ts = "2026-11-28T05:" .. ts .. "Z", control = f.control }
+    return claude.normalize_hook(rec)
+  end
+  local function feed(s, list) for _, e in ipairs(list) do state.apply(s, e) end end
+
+  -- (a) 包みの行 → control_started / control_recorded（provider）、live が付いて消える
+  local s = base()
+  local st = W("01:00.000", { agent = A1, tuid = "tu1", control = { id = "rt-1", name = "run-tests", phase = "started", cmd = "make test" } })
+  eq(#st, 1, "control started line → 1 event")
+  eq(st[1].event, "control_started", "phase started → control_started")
+  feed(s, st)
+  local c = s.controls["w:rt-1"]
+  ok(c ~= nil and c.live == true, "control_started → live")
+  eq(c and c.started_at, "2026-11-28T05:01:00.000Z", "started_at")
+  eq(state.control_summary(s, A1, 1795842061).live, 1, "summary: live 1 while it runs")
+  feed(s, W("01:02.000", { agent = A1, tuid = "tu1", control = { id = "rt-1", name = "run-tests", phase = "done", verdict = "pass", via = "exit0", ms = 2000 } }))
+  eq(c.live, nil, "control_recorded clears live")
+  eq(c.verdict, "pass", "verdict filled")
+  eq(c.sources, { wrap = true }, "sources.wrap")
+  eq(c.ts, "2026-11-28T05:01:00.000Z", "ts keeps the earlier time")
+  eq(state.control_summary(s, A1).live, 0, "summary: not live after done")
+
+  -- (b) 権限の拒否：合図（PermissionDenied）と transcript の p:<tuid> が 1 件にまとまる（どちらが先でも同じ）
+  local hook_pd = claude.normalize_hook({ session_id = "s1", hook_event_name = "PermissionDenied", prompt_id = "p1", agent_id = A1,
+    tool_name = "Bash", tool_use_id = "tu2", reason_head = "[Expose Local Services]", target = "python3 -m http.server",
+    _ts = "2026-11-28T05:02:00.000Z" })
+  eq(hook_pd[1].control_id, "p:tu2", "PermissionDenied → p:<tool_use_id>")
+  local seen = U("control_seen", "02:00.500", { control_id = "p:tu2", kind = "permission", by = "auto_mode", verdict = "deny",
+    reason = "[Expose Local Services]", tool_name = "Bash", tool_use_id = "tu2", agent_id = A1, prompt_id = "p1",
+    source = "transcript", src = "system" })
+  local s1, s2 = base(), base()
+  feed(s1, hook_pd); state.apply(s1, vim.deepcopy(seen))
+  state.apply(s2, vim.deepcopy(seen)); feed(s2, hook_pd)
+  eq(#s1.control_order, 1, "hook then transcript → 1 item")
+  eq(#s2.control_order, 1, "transcript then hook → 1 item")
+  eq(s1.controls["p:tu2"].sources, { hook = true, transcript = true }, "both sources (hook first)")
+  eq(s2.controls["p:tu2"].sources, { hook = true, transcript = true }, "both sources (transcript first)")
+  eq(state.control_summary(s1, A1).block, 1, "counted once (hook first)")
+  eq(state.control_summary(s2, A1).block, 1, "counted once (transcript first)")
+
+  -- (c) transcript で見た hook の拒否（h:<tuid>）は、包み越しの block があれば shadowed（どちらが先でも）
+  local wblock = W("03:00.000", { agent = A1, tuid = "tu3", control = { id = "pf-1", name = "protect-folders", phase = "done", verdict = "block", via = "exit2", reason = "no" } })
+  local hseen = U("control_seen", "03:00.100", { control_id = "h:tu3", kind = "hook", wrapped = false, verdict = "block",
+    via = "transcript", tool_use_id = "tu3", agent_id = A1, prompt_id = "p1", source = "transcript", src = "system" })
+  local s3, s4 = base(), base()
+  feed(s3, wblock); state.apply(s3, vim.deepcopy(hseen))
+  state.apply(s4, vim.deepcopy(hseen)); feed(s4, wblock)
+  eq(s3.controls["h:tu3"].shadowed, true, "h:<tuid> shadowed (wrap first)")
+  eq(s4.controls["h:tu3"].shadowed, true, "h:<tuid> shadowed (transcript first)")
+  local ids3 = {}
+  for _, x in ipairs(state.controls_of(s3, A1)) do ids3[#ids3 + 1] = x.id end
+  eq(ids3, { "w:pf-1" }, "shadowed is not listed")
+  eq(state.control_summary(s3, A1).block, 0, "wrapped block is counted from .cnt only (no counts yet)")
+  local unshadow = base()
+  state.apply(unshadow, vim.deepcopy(hseen))
+  eq(unshadow.controls["h:tu3"].shadowed, nil, "no wrapped block → not shadowed")
+  eq(state.control_summary(unshadow, A1).block, 1, "unwrapped hook block counted from the item")
+
+  -- (c2) 包みが 200 行の上限を超えた後の跳ね返し（exit 2）も二重に数えない（初回レビューの指摘 3）
+  --      包みの行 200 件・.cnt の b = 203・transcript の拒否 203 件（provider を通す）→ block は 203
+  local s8 = base()
+  for i = 1, 200 do
+    feed(s8, W(("06:%02d.%03d"):format(i % 60, i), { agent = A1, tuid = "tw" .. i,
+      control = { id = "pf-w" .. i, name = "protect-folders", phase = "done", verdict = "block", via = "exit2", reason = "no" } }))
+  end
+  state.apply(s8, { event = "control_counts", items = { { agent_id = A1, name = "protect-folders", prompt_id = "p1",
+    p = 0, b = 203, a = 0, e = 0, t = 0, u = 0, n = 203, lines = 200, ms_sum = 0, ms_max = 0 } } })
+  for i = 1, 203 do
+    local line = vim.json.encode({ type = "user", promptId = "p1", uuid = "uw" .. i, timestamp = "2026-11-28T05:07:00.000Z",
+      toolDenialKind = "permission-rule", message = { role = "user", content = { { type = "tool_result", tool_use_id = "tw" .. i,
+        is_error = true, content = "PreToolUse:Bash hook error: [/opt/p/bin/agentmap-wrap --root /r --name protect-folders -- /h/pf.py]: no" } } } })
+    local ix = { controls = {}, tool_ring = {} }
+    claude._scan_control_line(line, ix)
+    for _, c in ipairs(ix.controls) do
+      local ev = U("control_seen", "07:00.000", {})
+      for k, v in pairs(c) do ev[k] = v end
+      ev.agent_id, ev.source, ev.src = A1, "transcript", "system"
+      state.apply(s8, ev)
+    end
+  end
+  eq(state.control_summary(s8, A1).block, 203, "wrapped exit 2 past the 200-line cap → block 203, not 206")
+  local rows8 = {}
+  for _, r in ipairs(state.control_summary(s8, A1).rows) do rows8[#rows8 + 1] = tostring(r.wrapped) .. ":" .. tostring(r.name) end
+  eq(rows8, { "true:protect-folders" }, "no row for an 'unwrapped hook'")
+
+  -- (d) control_counts は置き換え（2 回当てても同じ）。ctl_rev は変わったときだけ上がる
+  local s5 = base()
+  local cnt = { event = "control_counts", items = { { agent_id = A1, name = "protect-folders", prompt_id = "p1",
+    p = 12, b = 2, a = 0, e = 0, t = 1, u = 0, n = 15, lines = 3, ms_sum = 45, ms_max = 9, ms_pass = 24 } } }
+  state.apply(s5, vim.deepcopy(cnt))
+  local rev = s5.ctl_rev
+  state.apply(s5, vim.deepcopy(cnt))
+  eq(s5.ctl_rev, rev, "same counts again → ctl_rev unchanged")
+  local sm = state.control_summary(s5, A1)
+  eq({ sm.pass, sm.block, sm.unknown }, { 12, 2, 1 }, "counts applied twice → same numbers")
+  eq(s5.last_seq, 0, "control_counts does not move last_seq")
+  eq(sm.rows[1].ms_avg, 3, "ms_avg = ms_sum / n")
+  eq(sm.rows[1].ms_max, 9, "ms_max")
+  eq(sm.rows[1].ms_pass_avg, 2, "ms_pass_avg = ms_pass / p（時間切れ・止めた回を入れない）")
+
+  -- (e) keep = 3：古い明細が落ちても数は同じ（pass から捨てる。包み越しの hook は .cnt が正本）
+  local s6 = base()
+  state.controls_keep = 3
+  for i = 1, 5 do
+    state.apply(s6, U("control_seen", ("04:0%d.000"):format(i), { control_id = "p:k" .. i, kind = "permission", by = "rule",
+      verdict = i == 2 and "cancelled" or "deny", tool_use_id = "k" .. i, agent_id = A1, prompt_id = "p1", source = "transcript", src = "system" }))
+  end
+  state.controls_keep = 500
+  eq(#s6.control_order, 3, "keep = 3 → 3 items left")
+  eq(s6.controls_dropped, 2, "controls_dropped = 2")
+  eq(s6.controls["p:k1"], nil, "the oldest item was dropped")
+  local sm6 = state.control_summary(s6, A1)
+  eq({ sm6.block, sm6.unknown }, { 4, 1 }, "summary counts include the dropped items")
+  eq(s6.control_tool["k1"], nil, "control_tool cleaned for the dropped item")
+
+  -- (f) agentmap 自身の制御（§3.4）：関門の pass・指示つき再開の fix・修正指示の fix・not_held
+  local s7 = base()
+  state.apply(s7, U("pause_requested", "05:00.000", { pause_id = "g1", agent_id = A1, kind = "gate", at = "next", src = "user" }))
+  state.apply(s7, U("pause_hit", "05:01.000", { pause_id = "g1", agent_id = A1, kind = "gate", via = "PreToolUse:Bash" }))
+  eq(state.controls_of(s7, A1)[1].verdict, "held", "PAUSED → held")
+  eq(state.control_summary(s7, A1).live, 0, "held is not counted as … (V67)")
+  eq(state.control_summary(s7, A1).own, 1, "held is counted as own")
+  state.apply(s7, U("pause_released", "05:03.000", { pause_id = "g1", agent_id = A1, reason = "user", waited_ms = 2000 }))
+  state.apply(s7, U("steer_requested", "05:04.000", { steer_id = "st1", agent_id = A1, text = "use docs/v3", via = "hook", src = "user" }))
+  state.apply(s7, U("pause_requested", "05:04.500", { pause_id = "g2", agent_id = A1, kind = "pause", at = "next", src = "user" }))
+  state.apply(s7, U("pause_hit", "05:05.000", { pause_id = "g2", agent_id = A1, kind = "pause" }))
+  state.apply(s7, U("pause_resumed", "05:06.000", { pause_id = "g2", agent_id = A1, reason = "user", steer_id = "st1", src = "user" }))
+  state.apply(s7, U("steer_delivered", "05:06.100", { steer_id = "st1", agent_id = A1, via = "PreToolUse:Bash" }))
+  state.apply(s7, U("steer_requested", "05:07.000", { steer_id = "st2", agent_id = A1, text = "also add tests", via = "hook", src = "user" }))
+  state.apply(s7, U("steer_delivered", "05:08.000", { steer_id = "st2", agent_id = A1, via = "PreToolUse:Bash" }))
+  state.apply(s7, U("steer_requested", "05:09.000", { steer_id = "st3", agent_id = A1, text = "stop now", via = "hook", src = "user" }))
+  state.apply(s7, U("steer_delivered", "05:10.000", { steer_id = "st3", agent_id = A1, via = "SubagentStop", mode = "block" }))
+  s7.steers.st3.held, s7.steers.st3.held_reason = false, "handback"
+  local got = {}
+  for _, x in ipairs(state.controls_of(s7, A1)) do got[#got + 1] = x.id .. "=" .. x.verdict end
+  eq(got, { "a:steer:st3=not_held", "a:steer:st2=fix", "a:pause:g2=fix", "a:pause:g1=pass" },
+    "agentmap controls newest first (the steer used by a pause is not listed twice)")
+  eq(state.control_by_id(s7, "a:pause:g2").reason, "use docs/v3", "fix reason = the instruction text")
+  eq(state.control_by_id(s7, "a:pause:g1").reason, "user", "pass reason = release_reason")
+  eq(state.control_by_id(s7, "a:pause:g1").ms, 2000, "pass ms = waited_ms")
+  eq(state.control_by_id(s7, "a:steer:st3").reason, "handback", "not_held reason = held_reason")
+  -- 本人の操作は ✓ ✗ ? … に数えず、own / own_rows にだけ数える（2026-11-28 本人の決定）
+  local sm7 = state.control_summary(s7, A1)
+  eq({ sm7.pass, sm7.block, sm7.unknown, sm7.live, sm7.total }, { 0, 0, 0, 0, 0 },
+    "agentmap's own controls are not counted as ✓ ✗ ? …")
+  eq(#sm7.rows, 0, "agentmap's own controls are not in rows")
+  eq(sm7.own, 4, "own = 4 (gate pass, pause fix, steer fix, steer not_held)")
+  local orows = {}
+  for _, r in ipairs(sm7.own_rows) do orows[#orows + 1] = r.name .. "=" .. r.n end
+  eq(orows, { "gate=1", "pause=1", "steer=2" }, "own_rows: gate, pause, steer")
+  eq(state.control_class(s7, state.control_by_id(s7, "a:pause:g2")), "own", "class of an agentmap control = own")
+  local filt = {}
+  for _, x in ipairs(state.controls_of(s7, A1, { filter = "block" })) do filt[#filt + 1] = x.id end
+  eq(filt, {}, "filter = block: no agentmap control")
+  local filt_u = state.controls_of(s7, A1, { filter = "unknown" })
+  eq(#filt_u, 0, "filter = unknown: not_held is not a no-verdict")
+  local fown = {}
+  for _, x in ipairs(state.controls_of(s7, A1, { filter = "own" })) do fown[#fown + 1] = x.id end
+  eq(fown, { "a:steer:st3", "a:steer:st2", "a:pause:g2", "a:pause:g1" }, "filter = own")
+  local tot7 = state.control_totals(s7)
+  eq({ tot7.total, tot7.own, #tot7.boxes }, { 0, 4, 0 }, "control_totals: own 4, no automatic verdict, no box in boxes")
+  eq(tot7.own_boxes, { { id = A1, own = 4 } }, "control_totals.own_boxes")
+  -- 修正指示の届け方（views/controls.lua の結果の文に使う）
+  eq(state.control_by_id(s7, "a:steer:st3").delivery, "end", "steer delivered at SubagentStop (block) → end")
+  eq(state.control_by_id(s7, "a:steer:st2").delivery, nil, "no mode, via hook → delivery unknown")
+  eq(state.control_by_id(s7, "a:pause:g2").steer_id, "st1", "gate fix carries its steer_id")
+  eq(state.steer_delivery({ mode = "deny" }), "tool", "mode deny → tool")
+  eq(state.steer_delivery({ mode = "context" }), "tool", "mode context → tool")
+  eq(state.steer_delivery({ via = "relay", delivered_via = "SendMessage" }), "relay", "via relay → relay")
+  eq(state.steer_delivery({ via = "relay", mode = "block" }), "relay", "via relay wins over mode")
+  eq(state.steer_delivery({ via = "terminal" }), "terminal", "via terminal → terminal")
+  eq(state.steer_delivery({ via = "hook" }), nil, "nothing recorded → nil")
+
+  -- (g) control_summary の rows：block の多い順
+  local s8 = base()
+  state.apply(s8, { event = "control_counts", items = {
+    { agent_id = A1, name = "slow-check", prompt_id = "p1", p = 30, b = 0, n = 30, ms_sum = 300, ms_max = 20 },
+    { agent_id = A1, name = "protect-folders", prompt_id = "p1", p = 5, b = 3, n = 8, ms_sum = 16, ms_max = 3 } } })
+  state.apply(s8, U("control_seen", "06:00.000", { control_id = "p:r1", kind = "permission", by = "user", verdict = "deny",
+    tool_use_id = "r1", agent_id = A1, prompt_id = "p1", reason = "no", source = "transcript", src = "system" }))
+  local keys = {}
+  for _, r in ipairs(state.control_summary(s8, A1).rows) do keys[#keys + 1] = r.key end
+  eq(keys, { "hook:protect-folders", "permission:user", "hook:slow-check" }, "rows: most blocks first")
+  local tot = state.control_totals(s8)
+  eq({ tot.pass, tot.block, tot.total }, { 35, 4, 39 }, "control_totals")
+  eq(tot.boxes, { { id = A1, pass = 35, block = 4, unknown = 0, live = 0 } }, "control_totals.boxes")
+
+  -- (h) flow_view：ROOT はその流れの分だけ（.cnt の pid と明細の prompt_id）、prompt_id の無い明細はどの流れにも
+  local s9 = base()
+  state.apply(s9, U("run_prompt", "07:00.000", { prompt_id = "p2", prompt_head = "second" }))
+  state.apply(s9, { event = "control_counts", items = {
+    { agent_id = "ROOT", name = "chk", prompt_id = "p1", p = 4, n = 4 },
+    { agent_id = "ROOT", name = "chk", prompt_id = "p2", p = 1, b = 1, n = 2 },
+    { agent_id = A1, name = "chk", prompt_id = "p1", p = 7, n = 7 } } })
+  state.apply(s9, U("control_seen", "07:01.000", { control_id = "p:f2", kind = "permission", by = "rule", verdict = "deny",
+    tool_use_id = "f2", agent_id = "ROOT", prompt_id = "p2", source = "transcript", src = "system" }))
+  state.apply(s9, U("control_seen", "07:02.000", { control_id = "h:nopid", kind = "hook", wrapped = false, verdict = "error",
+    agent_id = "ROOT", source = "transcript", src = "system" }))
+  local v1, v2 = state.flow_view(s9, "p1"), state.flow_view(s9, "p2")
+  local r1, r2 = state.control_summary(v1, "ROOT"), state.control_summary(v2, "ROOT")
+  eq({ r1.pass, r1.block, r1.unknown }, { 4, 0, 1 }, "flow p1: ROOT = p1's .cnt + the item without prompt_id")
+  eq({ r2.pass, r2.block, r2.unknown }, { 1, 2, 1 }, "flow p2: ROOT = p2's .cnt + p2's item + the item without prompt_id")
+  eq(state.control_summary(v1, A1).pass, 7, "flow p1: the child's counts")
+  eq(state.control_summary(v2, A1).total, 0, "flow p2: the child of p1 is not there")
+  eq(v2.controls["h:nopid"] == s9.controls["h:nopid"], true, "flow view refers to the same item tables")
+  eq(state.control_totals(s9).pass, 12, "whole state counts every flow")
+
+  -- (i) control_live：15 分を過ぎた・箱が終わった → false（数は unknown へ）
+  local s10 = base()
+  feed(s10, W("08:00.000", { agent = A1, tuid = "tu9", control = { id = "lv-1", name = "slow", phase = "started" } }))
+  local lc = s10.controls["w:lv-1"]
+  local t0 = util.parse_iso("2026-11-28T05:08:00.000Z")
+  eq(state.control_live(s10, lc, t0 + 60), true, "1 minute after start → live")
+  eq(state.control_live(s10, lc, t0 + 16 * 60), false, "16 minutes → not live")
+  eq(state.control_summary(s10, A1, t0 + 16 * 60).unknown, 1, "a stale live hook counts as unknown")
+  state.apply(s10, U("agent_finished", "08:10.000", { agent_id = A1 }))
+  eq(state.control_live(s10, lc, t0 + 60), false, "box ended → not live")
+
+  -- (j) controls_unscanned：終わった箱のうち transcript をまだ読み切っていないもの
+  eq(state.controls_unscanned(s10), 1, "ended a1 not scanned → 1")
+  state.apply(s10, U("controls_scanned", "08:11.000", { agent_id = A1, size = 10, src = "system" }))
+  eq(state.controls_unscanned(s10), 0, "after controls_scanned → 0")
+  eq(s10.agents[A1].ctl_scanned, true, "a.ctl_scanned")
+  state.apply(s10, U("controls_truncated", "08:12.000", { n = 500, src = "system" }))
+  eq(s10.controls_truncated, true, "controls_truncated")
+
+  -- (k) 知らない phase・verdict も落とさない（unknown の組）
+  local odd = W("09:00.000", { agent = A1, control = { id = "od-1", name = "odd", phase = "weird", verdict = "maybe" } })
+  eq(odd[1].event, "control_recorded", "unknown phase → control_recorded")
+  local s11 = base()
+  feed(s11, odd)
+  eq(state.control_class(s11, s11.controls["w:od-1"]), "unknown", "unknown verdict → unknown class")
+
+  -- (l) fixtures/state_small.lua の _controls（W2 の描画の試験が写して使う）
+  local small = dofile(here .. "/fixtures/state_small.lua")
+  eq(state.control_summary(small, "a1").total, 0, "state_small as is: no controls (the drawing stays the same)")
+  for k, v in pairs(small._controls) do small[k] = v end
+  local ss = state.control_summary(small, "a1")
+  eq({ ss.pass, ss.block, ss.unknown, ss.live }, { 12, 3, 0, 0 }, "state_small with _controls: a1 = ✓12 ✗3")
+  eq(#state.controls_of(small, "a1"), 2, "state_small with _controls: 2 items on a1")
+  eq(state.control_summary(small, "ROOT").total, 0, "state_small with _controls: ROOT's resumed pause is not a ✓")
+  eq(state.control_summary(small, "ROOT").own, 1, "state_small with _controls: ROOT has the resumed pause as own")
 end
 
 vim.fn.delete(TMP, "rf")

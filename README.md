@@ -4,7 +4,8 @@ See what your Claude Code agents are doing, as a live map inside Neovim.
 
 ![agentmap.nvim: agents run; one is paused from the map and resumed with an instruction that reaches it when it tries to finish, then it is held at the gate; it stops to ask and the human check turns from purple to green](demo/agentmap.gif)
 
-*The demo replays made-up records (`demo/`); no real session is shown.*
+*The demo replays made-up records (`demo/`); no real session is shown. It was recorded with 0.1,
+so its map flows left to right (`direction = "right"` since 0.2.0).*
 
 Claude Code can start sub-agents, and those can start their own. agentmap.nvim draws that
 work as a map from `START` through stages to `END`: who started whom, what is running, what
@@ -15,8 +16,9 @@ every run, so you can open old ones later.
 
 ## What it shows
 
-- **The map.** Parent, children and grandchildren as boxes, laid out `START ▶ stage 1 ▶ stage 2 ▶ … ▶ END`.
-  Agents started together share a stage. Each box shows its status in text *and* color:
+- **The map.** Parent, children and grandchildren as boxes, from `START` at the top through the stages
+  down to `END`. Agents started together share a stage and sit side by side, wrapping onto more rows
+  when the window is narrow. `V` turns the map to flow left to right. Each box shows its status in text *and* color:
   `[PENDING]` grey, `[RUNNING]` yellow, `[WAITING]` purple, `[REVIEW]` blue, `[DONE]` green,
   `[REWORK]` / `[FAILED]` red. One map per prompt you typed.
 - **Why, how and what came back.** The detail view of an agent shows why the parent delegated
@@ -41,6 +43,12 @@ every run, so you can open old ones later.
   finishes, waits for you (10 minutes at most), and takes an instruction when you resume it.
   Optional gate (`X`): every sub-agent waits at its end for your pass or fix. The box turns orange
   (`[PAUSED]` / `[GATE]`). See [Pausing an agent and the gate](#pausing-an-agent-and-the-gate).
+- **What stopped an agent, and why.** The bottom edge of each agent box counts the checks it went
+  through: `✓` passed, `✗` bounced, `?` no verdict (the check failed or timed out, so Claude Code went
+  on without it). Only automatic verdicts are counted: your own check hooks and permission denials
+  (auto mode, your "No", `permissions.deny`). `c` shows what stopped the agent and the reason it was
+  given, and lists your own gates, pauses and instructions in a group of their own. See
+  [Controls](#controls-what-stopped-an-agent-and-why).
 
 ### How is it different from other tools?
 
@@ -79,8 +87,8 @@ Claude Code ── hooks ──▶ bin/agentmap-collect ──▶ <root>/project
 | | Version |
 |---|---|
 | Neovim | 0.10 or newer |
-| Python | 3 (standard library only). `python3`, `python` or `py -3` is used, in that order |
-| Claude Code | verified with 2.1.283 – 2.1.289 (see [Compatibility](#compatibility)) |
+| Python | 3 (standard library only); the check wrapper `bin/agentmap-wrap` needs 3.7 or later. `python3`, `python` or `py -3` is used, in that order |
+| Claude Code | verified with 2.1.283 – 2.1.332 (see [Compatibility](#compatibility)) |
 | OS | Linux, macOS, WSL. Windows-native Neovim is **experimental** |
 
 Optional: `git` (for the diff view), [oil.nvim](https://github.com/stevearc/oil.nvim)
@@ -125,6 +133,20 @@ Sessions from before the hooks were installed can be imported from Claude Code's
 with `:AgentMapRuns` or `:AgentMapImport`.
 
 ### Upgrading
+
+From 0.1.2 to 0.2.0: the map flows top to bottom by default. To get the left-to-right map back, set
+`direction = "right"`; to let the window width decide, set `direction = "auto"`. `V` switches on the
+map. Exports follow the setting: the Mermaid diagram starts with `flowchart TD` unless `direction`
+is `"right"` or `"auto"`. Whether the map fits is now measured on the map's window. With
+`open = "tab"`, 0.1.2 used the width of the whole screen, so a map sharing its tab with a terminal was
+laid out as if it had the full width.
+
+Nothing stops working if you do nothing. Run `:AgentMapInstallHooks` once to
+also record auto mode denials as they happen (`PermissionDenied`); until then they are read from the
+transcript. Runs recorded with 0.1.2 open as before: a box gets marks on its bottom edge only when
+Claude Code's transcript shows a permission denial or a hook that blocked, failed or timed out. The
+pauses, gate decisions and instructions you sent in those runs add no mark; `c` lists them under
+"Your gates, pauses and instructions".
 
 From 0.1.1 to 0.1.2: run `:AgentMapInstallHooks` again. The delivery hooks get `--pause` and a
 630 s timeout, steering now arrives when an agent tries to finish (the old registration hands it
@@ -172,6 +194,10 @@ through the real recorder. The `sleep 1` gives it time to write the first record
 | `:AgentMapPause {n\|id} [next\|stop]` | Pause an agent at its next tool call or when it finishes (`next`, default), or only when it finishes (`stop`) |
 | `:AgentMapResume {n\|id}` | Resume a paused agent (a box waiting at the gate: let it pass) |
 | `:AgentMapGate [on\|off]` | Gate of the run on screen on / off (no argument: toggle) |
+| `:AgentMapControls [n\|id\|run]` | Controls of an agent (no argument: the box under the cursor) or of the whole run |
+| `:AgentMapWrap [name] {command}` | Print a check hook's command wrapped so its results are recorded; also put it in the `+` register (writes no file) |
+| `:AgentMapPrune[!] [days]` | Delete runs older than `days` (default `retention.days`); shows the count and size and always asks first |
+| `:AgentMapColors` | Show every color role, its highlight group and its current color (`q` / `Esc` closes) |
 
 ### Keys in the map
 
@@ -192,17 +218,95 @@ All keys are local to the map buffer; nothing global is mapped unless you ask fo
 | `s` | Steer: write an instruction to this agent (a sub-agent: when it finishes, or now through the main agent; see [Steering](#steering-a-running-agent)) |
 | `x` | Pause this agent / resume it (a box waiting at the gate: Pass / Fix menu; see [Pausing](#pausing-an-agent-and-the-gate)) |
 | `X` | Gate on / off for this run: every sub-agent waits at its end for pass / fix |
+| `c` | Controls of this agent: what let it through, bounced it or held it, and why (a gate or HUMAN CHECK box: its agent) |
+| `C` | Controls of the whole run |
 | `e` | Export |
 | `r` | Reload |
 | `R` | Past runs |
 | `v` | Switch between map and list |
+| `V` | Switch the flow: top to bottom ↔ left to right |
 | `?` | Key list |
 | `q` | Close |
 
 In the detail, transcript and diff views: `BS` goes back, `q` closes, `Enter` opens the
-agent / parent / HUMAN CHECK on the line, and `t` / `d` / `w` / `a` / `s` / `x` work as in the map.
+agent / parent / HUMAN CHECK on the line, and `t` / `d` / `w` / `a` / `s` / `x` / `c` work as in the map.
+In a controls list, `Enter` opens one control, `f` cycles the filter (all / bounced / no verdict /
+your gates, pauses and instructions), `BS` goes back and `q` closes.
 
-When the map is too wide for the window it opens as a list (tree) instead; `v` switches.
+### Direction of the map
+
+The map flows top to bottom by default. A parent sits above its children, and children started
+together sit side by side in the order they started. When they do not fit across the window, they
+wrap onto the next row, and a line down the left side joins the rows. A 40-column window holds one
+box per row, 60 to 80 columns hold two, and about 90 columns hold three. Boxes have the same size
+and content in both directions (`box_w = 23` fits three per row in an 80-column window).
+
+`V` switches the map between top to bottom and left to right, and `v` switches between the map and
+the list (tree). On a top-to-bottom map the legend line in the header starts with `V flow (down)`,
+so a narrow window still shows it. The `direction` option sets how the map opens:
+
+- `"down"` (default): top to bottom.
+- `"right"`: left to right, as in 0.1.2.
+- `"auto"`: left to right when that fits the window, otherwise top to bottom.
+
+With `mode = "auto"`, a map that does not fit the window opens as the list. Top to bottom, that
+happens only in a window narrower than one box or with deeply nested agents. After `V` the map stays
+a map even when it does not fit. The direction you pick with `V` stays until you quit Neovim, even if
+you close the map or open another run. To go back to your `direction` setting (`"auto"`, say),
+restart Neovim.
+
+The width that counts is the width of the map's own window. If a terminal or another window shares
+the tab with the map, the map is laid out for the space it has, and it is laid out again as soon as
+you move a window border. When the tab holds only the map and the detail window, the two widths are
+added together, so opening the detail does not rearrange the map. With other windows in the tab,
+opening the detail never squeezes the map's window below one column of boxes, and closing the detail
+puts the map's window back at the width it had before (or at the width you dragged it to while the
+detail was open).
+
+Three children in a 40-column window:
+
+```text
+         ┌────────────┐
+         │   START    │
+         └─────┬──────┘
+               │
+               ▼
+  ┌──────────────────────────┐
+  │ ROOT  c0ffee01           │
+  │ fable-5-1 · main         │
+  │ fan out 3                │
+  │ [RUNNING] ~66.6% 10:00   │
+  └ ✓120 ✗13 ?1 ─────────────┘
+┌──────────────┤
+│              ▼
+│ ┌──────────────────────────┐
+│ │ fix tests            [1] │
+│ │ opus-5-5 · general-purp… │
+│ │ task: task 1             │
+│ │ [RUNNING] ~50.0% 5:00    │
+│ └ ✓12 ✗3 ?1 ───────────────┘
+├──────────────┐
+│              ▼
+│ ┌──────────────────────────┐
+│ │ update docs          [2] │
+│ │ opus-5-5 · general-purp… │
+│ │ task: task 2             │
+│ │ [RUNNING] ~50.0% 5:00    │
+│ └ ✓4 ──────────────────────┘
+├──────────────┐
+│              ▼
+│ ┌──────────────────────────┐
+│ │ refactor graph       [3] │
+│ │ opus-5-5 · general-purp… │
+│ │ task: task 3             │
+│ │ [DONE] 100.0% 3:20       │
+│ └──────────────────────────┘
+└──────────────┐
+               ▼
+         ┌────────────┐
+         │   END …    │
+         └────────────┘
+```
 
 ### Progress and the light
 
@@ -252,6 +356,41 @@ Each box shows how far the agent is, next to its elapsed time:
 English is the default. For Japanese: `opts = { lang = "ja" }`, or `vim.g.agentmap_lang = "ja"`
 before the plugin loads.
 
+### Colors
+
+The map uses your colorscheme's diagnostic colors by default. To change them, name a role:
+
+```lua
+require("agentmap").setup({
+  theme = "neon",                          -- "default" | "neon" (bright colors for dark backgrounds)
+  colors = {
+    running = "#ffd000",                   -- "#rrggbb"
+    blocked = "Red",                       -- or a color name
+    edge = { fg = "#5c6370", italic = true },  -- or a table for nvim_set_hl
+  },
+})
+```
+
+| Role | Highlight group |
+|---|---|
+| `pending` `running` `review` `done` `failed` `waiting` `paused` | `AgentMapPending` `AgentMapRunning` `AgentMapReview` `AgentMapDone` `AgentMapFailed` (and `AgentMapRework`) `AgentMapWaiting` `AgentMapPaused` |
+| `pass` `blocked` `unknown` | `AgentMapCtlPass` `AgentMapCtlBlock` `AgentMapCtlUnknown` (the `✓` `✗` `?` marks) |
+| `edge` `header` | `AgentMapEdge` `AgentMapHeader` |
+| `light` | `AgentMapFlow1`–`3` (the light along the lines; its shades are made from the one color) |
+
+- The `done` color is also used for the light that flows back when an agent finishes, and the
+  `waiting` color for the light into a HUMAN CHECK that waits for you.
+- A string keeps the role's current style (bold and so on) and changes only the color; a table
+  replaces the whole definition.
+- What wins, strongest first: `colors` > `theme = "neon"` > groups you or your colorscheme define
+  yourself > the defaults.
+- `theme = "neon"` applies only while `background` is `dark`; with a light background the defaults
+  stay. `colors` apply on any background.
+- With `theme = "default"` and no `colors`, nothing changes.
+- Unknown roles, unreadable colors and unknown theme names are reported once and ignored.
+- `:AgentMapColors` shows every role, its group, its current color and a sample in a floating
+  window (`q` or `Esc` closes it).
+
 ## Configuration
 
 All options with their defaults:
@@ -264,13 +403,15 @@ require("agentmap").setup({
   python = nil,                -- nil → first of "python3", "python", "py -3"; or a string / list
   open = "tab",                -- where the map opens: "tab" | "vsplit" | "current"
   aux_width = 0.45,            -- width of the side view (share of the screen)
-  box_w = 26,                  -- inner width of a box
+  box_w = 26,                  -- inner width of a box (23 fits three per row in an 80-column window, top to bottom)
   col_gap = 7,                 -- space between boxes
   mode = "auto",               -- "box" | "tree" | "auto" (tree when the map does not fit)
+  direction = "down",          -- "down" | "right" | "auto" (auto: left to right when it fits, else top to bottom)
   poll_ms = 1500,              -- how often files are checked for changes
   debounce_ms = 200,           -- wait before redrawing after a change
   switch_delay_ms = 15000,     -- after a prompt finishes, wait this long before following the next one
-  detail = { progress_max = 40, note_chars = 120, report_chars = 4000, lead_chars = 400 },
+  detail = { progress_max = 40, note_chars = 120, report_chars = 4000, lead_chars = 400,
+    controls_max = 8 },        -- controls_max: non-pass controls listed in the detail view
   transcript = { max_chars = 2000, max_bytes = 5e6, notes_first_bytes = 1e6, notes_max = 400 },
   review = {
     provider = "auto",         -- "auto" | "manual" | name of a registered provider
@@ -326,6 +467,20 @@ require("agentmap").setup({
     release_on_exit = false,   -- true: closing Neovim resumes every pause of the run on screen
     notify = true,             -- notices: paused, waiting at the gate, resumed by itself
   },
+  controls = {                 -- false = { enabled = false }
+    enabled = true,            -- false: no marks, sections or lists, and transcripts are not read for them
+                               -- (the wrapper and the PermissionDenied hook still record)
+    transcript = true,         -- read permission denials and unwrapped hooks' results from Claude Code's transcript
+    marks = { pass = "✓", block = "✗", unknown = "?", live = "…" },  -- 1–2 cells each, e.g. "o" "x" "?" "."
+    notify = "bounce",         -- "bounce" | "all" (also no verdict) | false
+    keep = 500,                -- control details kept per run (50–5000); the counts are never dropped
+  },
+  retention = {
+    days = nil,                -- a number: once a day, remove runs older than this (nil: never automatically)
+    keep_runs = 20,            -- always keep this many newest runs per project
+  },
+  theme = "default",           -- "default" | "neon"; see Colors
+  colors = {},                 -- role → "#rrggbb", a color name or an nvim_set_hl table; see Colors
 })
 ```
 
@@ -627,6 +782,130 @@ file every 100 ms) instead of returning. Removing the file (`x`) lets the hook r
   name), `GATE` marks a run whose gate is on, and `<root>/pause.pending` is the flag the shell check
   looks at. Like the steering files, any process running as your user can write them.
 
+## Controls: what stopped an agent, and why
+
+A box that runs slowly can be thinking, or it can be hitting the same wall again and again. The
+bottom edge of each agent box tells you which:
+
+```
+┌──────────────────────────┐
+│ fix tests              [3]│
+│ sonnet · general-purpose  │
+│ task: make the tests pass │
+│ [RUNNING] 41.0%  2:13     │
+└ ✓12 ✗3 ?1 ───────────────┘
+```
+
+| Mark | Meaning |
+|---|---|
+| `✓` (green) | passed: a check let the action through |
+| `✗` (red) | bounced: a check or a permission (a rule, auto mode, your "No" in the dialog) stopped the action, or a check did not let the agent finish yet |
+| `?` (yellow) | no verdict: the check failed, timed out or asked you. **When a check fails or times out, Claude Code goes on without it** |
+| `…` | a wrapped check is still running (1 s or more) |
+
+The marks count only what a check hook or a permission decided on its own. Your own gates, pauses
+and instructions are not counted, so a red `✗` always means a check or a permission stopped
+something. They are listed when you press `c`, in a group of their own with the pause and steering
+marks (never `✓` `✗` `?`, never red or green). A box that has only those keeps a plain edge.
+
+The marks differ in shape, so color is not needed to read them. The box keeps its size and place.
+Nothing is drawn when a box has no controls, and the run's total is shown in the header. While a run
+has a mark, the legend under the header adds `controls: ✓ passed  ✗ bounced  ? no verdict`, set
+apart from the key list (`│ ? keys`) so the two `?` are not confused.
+`controls.marks` changes the characters (for fonts without them).
+
+**Where the controls come from**
+
+1. **Your check hooks, wrapped.** A hook you put in front of the wrapper `bin/agentmap-wrap` is
+   counted on every run: passes, bounces, failures, timeouts and its time.
+2. **Permissions.** Auto mode's classifier, your "No" in the permission dialog, a
+   `permissions.deny` rule. They are read from Claude Code's transcript (`toolDenialKind`), and auto
+   mode denials also from the `PermissionDenied` hook as they happen.
+3. **Your own actions, listed apart.** The gate, pauses and steering instructions (`gate`, `pause`,
+   `steer`) are taken from AgentMap's existing records. They are listed with the controls but never
+   counted on the box edge, in the header, in notices or in the export's counts.
+
+Hooks you have not wrapped still show up when they block, fail or time out (read from the
+transcript). How often they passed and how long they took is not known, and the views say so.
+
+**Reading them.** `c` on a box lists its controls: one line per check with `✓` `✗` `?` and the
+average time, then the events, newest first, then your own gates, pauses and instructions (what you
+did and, for an instruction, its text). `f` cycles the filter, `Enter` opens one control:
+when, which agent, which check, what it looked at (`Bash  rm -rf ./build/cache`), the verdict and
+how the hook gave it, the reason, and what happened next ("Claude Code did not run the tool. The
+agent received the reason as the tool's error."). `C` shows the whole run: where agents were
+bounced, each check's counts, how many gates, pauses and instructions you used per agent, and the
+hooks in your Claude Code settings, wrapped or not. The detail view has a `■ Controls` section and
+exports have a `## Controls` section; in both, your own actions come after the checks, apart from them.
+
+When a box is bounced, you get a notice (`controls.notify`): at most one every 5 seconds, and
+bounces in between are added to the next one as `(+n more)`. Bounces already recorded when you
+open the map are not announced, and your own gates, pauses and instructions never are. `"all"` also
+announces `?`; `false` turns notices off.
+
+**Wrapping a check hook.** AgentMap never edits your hooks. Run, for example,
+
+```vim
+:AgentMapWrap protect-folders python3 ~/.claude/hooks/protect-folders.py
+```
+
+It prints the wrapped command and the hook entry, and puts the command in the `+` register. In
+`settings.json`, replace the hook's `"command"` with it; keep `matcher`, `timeout` and `async` as
+they are. The first word is the check's name unless it is a program on your `PATH`; without a name,
+the file name of the command is used. Before:
+
+```json
+{
+  "type": "command",
+  "command": "python3 ~/.claude/hooks/protect-folders.py",
+  "timeout": 10
+}
+```
+
+After (your paths differ):
+
+```json
+{
+  "type": "command",
+  "command": "H='python3 ~/.claude/hooks/protect-folders.py'; W=/home/you/.local/share/nvim/lazy/agentmap.nvim/bin/agentmap-wrap; if [ -r \"$W\" ] && command -v python3 >/dev/null 2>&1; then exec python3 \"$W\" --root /home/you/.local/share/nvim/agentflow --name protect-folders -- \"$H\"; else exec sh -c \"$H\"; fi",
+  "timeout": 10
+}
+```
+
+- **The wrapper decides nothing.** It gives the hook the same input, returns its output and exit
+  code byte for byte, and only then writes the record. If writing the record fails, the result is
+  the same. If the plugin or Python is gone, the command runs your hook directly, so the check
+  does not disappear.
+- **Cost.** A few tens of milliseconds per call, mostly Python's start-up (in our measurements
+  the wrapped hook took about 20 to 25 ms longer than the same hook run directly).
+- **Exit code 2.** A hook that answers with exit code 2 works the same, but the text the model
+  receives names the registered command in brackets, which is now the whole wrapped command. Hooks
+  that answer with JSON (`permissionDecision: "deny"`) are not affected; the examples do that.
+- **Script path.** If the command runs a script that is not there
+  (`python3 ~/.claude/hooks/missing.py`), the hook fails on every call, wrapped or not. python3
+  exits with 2 then, which Claude Code reads as a block, so every matching tool is stopped.
+  `:checkhealth agentmap` warns when it can tell that the file is missing.
+- **One hole.** If Python runs but the wrapper file itself is broken, Claude Code treats it as a
+  failed hook and goes on without the check. `:checkhealth agentmap` runs the wrapper once to
+  catch this, and lists your wrapped and unwrapped hooks.
+- `:AgentMapInstallHooks` never touches wrapped hooks. It only manages AgentMap's own recorder.
+
+**Examples** (not registered; copy and register them yourself):
+[`examples/hooks/protect-folders.py`](examples/hooks/protect-folders.py) stops a Bash command that
+deletes a protected folder or something inside it. It is an example to start from, not a complete
+guard: it reads only the command text, so a command kept in a variable, `sh -c '…'`, deletions
+inside other scripts or programs, `find -exec rm`, deleting the parent folder (`rm -rf ~`) and
+overwrites with Write are not caught. [`examples/hooks/finish-needs-report.py`](examples/hooks/finish-needs-report.py) sends a
+sub-agent back once when it tries to finish without a `## Report` section. Both say in their
+reason which check spoke, what it looked at, which rule matched, what happened and what to do next.
+[docs/controls.md](docs/controls.md) has the details: the wrapper's promises, how each answer is
+read, the record format and the limits.
+
+**Limits.** Transcripts are read up to 20 MB per agent; later denials appear only for auto mode
+(from the hook). When Claude Code has deleted a transcript, its denials cannot be read. When you
+open an old run, the transcripts of finished agents are read one agent every 0.2 s, and the views
+say how many are left.
+
 ## Review and verdict providers
 
 Press `a` on an agent (or use `:AgentMapReview`) to record `PASS`, `RETRY` or `ESCALATE` with a
@@ -653,6 +932,8 @@ choose by hand. You still make the final choice; the proposal is logged next to 
 `:AgentMapExport` (or `e` in the map) writes the prompt shown in the map: an overview, the map as a
 Mermaid diagram and as a text tree, every agent with its brief and report, the human checks,
 the reviews, the changed files and the tool calls.
+The Mermaid diagram flows top to bottom (`flowchart TD`) by default and left to right
+(`flowchart LR`) when `direction` is `"right"` or `"auto"`; `V` on the map does not change it.
 Files go to `<root>/projects/<project>/runs/<session>/exports/` unless you give a path.
 
 - **Markdown**: always available.
@@ -700,16 +981,43 @@ Stored, per event:
 - pauses: when they were placed, where the agent stopped and when it resumed (`events.jsonl`,
   `hooks.jsonl`). Pause files hold no text; `pause/<agent>.hit.json` holds the tool name and its
   `tool_use_id` while the agent waits
+- controls: the check's name, the last 120 characters of its real command, the verdict, the reason
+  (300 characters), the tool name, what it looked at (120 characters, as above) and the time it
+  took. A pass is 8 bytes in `controls/*.cnt`; a line is written only for the rest, the first pass
+  and a pass of 1 second or more, at most 200 per agent, check and prompt
+- what you wrote in a permission dialog when you said No (300 characters)
 
 Not stored:
 
 - full prompts, tool output, file contents, Read / Grep / web tool calls
+- a check hook's full input or full output
 - anything that looks like a secret: `api_key=…`, `token: …`, `password=…`, `Bearer …`,
   `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `xox…-`, `AIza…` are replaced with `***` before writing
 
-The detail and transcript views read Claude Code's own transcript files (in `claude_config_dir`)
-when you open them; they are not copied. Exports are written only when you ask.
-To delete records, delete folders under `<root>/projects/`.
+Redaction is pattern-based and best-effort: it masks `key=value` pairs, `--password`/`--token` style
+options, `user:pass@` in URLs, `-u user:pass`, `mysql -pVALUE` and well-known key shapes, but cannot
+catch secrets passed as positional arguments, read from files or stdin, or encoded (e.g. base64).
+Avoid putting secrets on the command line.
+
+Everything above that holds text goes through the same secret filter. The detail and transcript
+views, and the controls reader, read Claude Code's own transcript files (in `claude_config_dir`);
+they are not copied. Exports are written only when you ask.
+
+### Removing old records
+
+`:AgentMapPrune 30` removes runs older than 30 days (by their newest record). It shows how many
+runs and how many MB first and always asks, also with `!`. Kept in any case:
+
+- the newest `retention.keep_runs` (20) runs of each project
+- the run shown in the map
+- a run with a pause file left
+- a run that has not ended and was written to in the last 24 hours
+
+Only `<root>/projects/<project>/runs/<session>` folders are removed, and only those with an
+AgentMap record in them (`hooks.jsonl` or `events.jsonl`); any other folder there is skipped. To do it automatically, set
+`retention = { days = 30 }`: once a day, when the map opens, older runs are removed with one notice
+(only when something was removed). Without `retention.days` (the default) nothing is removed
+automatically. You can still delete folders under `<root>/projects/` by hand.
 
 ## Containers, WSL and Windows
 
@@ -731,6 +1039,7 @@ real hook payloads (see `tests/fixtures/`).
 | 2.1.289 | 2026-10-04 | Full run through Neovim: progress, light, steering, parent notice, HUMAN CHECK, export. A long line typed into `claude` needs Enter sent separately (`steer.submit_delay_ms`, now 300) |
 | 2.1.291 | 2026-10-06 | Stop / SubagentStop `decision: block` feedback followed (sub-agents 17/17, main agent 9/9); text in a `PreToolUse` deny ignored by Sonnet; the Agent tool runs in the background by default; relay with `SendMessage` (queued to the sub-agent's next tool round); a message to a finished sub-agent starts it again; hidden helper agents send a `SubagentStop` without a start in interactive mode (ignored) |
 | 2.1.294 | 2026-10-08 | Auto mode: sub-agents report through `SubagentHandback` (`toolEndsTurn`); `Stop` / `SubagentStop` / `PostToolUse` blocks after it are discarded (`[end-turn] Stop hook block discarded`); a deny just before the hand-back followed by Sonnet 2/2, Haiku 0/2; relay followed by Haiku 2/2 + Sonnet 1/1 (running) and Haiku 3/3 + Sonnet 1/1 (finished: it starts again); the hook can hold at `PreToolUse:SubagentHandback`; payloads carry `permission_mode`; the parent gets `<agent-message>[Subagent hand-back]`; auto mode is the default permission mode even with `--setting-sources project`; a Haiku 5.5 main model stays in auto mode (its sub-agents hand back), while Haiku 4.5 on 2.1.292 turned it off; `--permission-mode default` gives sub-agents that report with plain text (their end is held as before); `-p` with a Sonnet main model is auto |
+| 2.1.332 | 2026-11-28 | Controls: a `PreToolUse` hook that blocks (exit 2, or JSON `deny` / `block`) gets no later hook event, so only the hook knows; exit 1 and timeouts let the tool run with no sign to the model; the wrapper is invisible to Claude Code except for the bracketed command in an exit-2 message; check hooks run before permission rules; `toolDenialKind` in the transcript tells `user-rejected`, `automode-blocked`, `permission-rule` and the rest apart, and hook blocks are `permission-rule` with a `PreToolUse:<tool> hook error:` text. The `PermissionDenied` payload is taken from the binary; no real one has been seen yet |
 | 2.1.289 | 2026-10-05 | Pausing: a hook without `timeout` is stopped after 600 s; an explicit `timeout` is kept (630 s and 7200 s tested). Past the timeout Claude Code ends the hook (SIGTERM) and runs the tool, showing nothing. Esc does not stop background sub-agents; `/exit` with background work asks (stop tasks / move to background / stay). A hook that waits on the main agent's tool shows `running PreToolUse hooks…` in the spinner; on a sub-agent nothing is shown |
 
 Hooks used: `SessionStart`, `UserPromptSubmit`, `PreToolUse` (Agent, AskUserQuestion,
@@ -738,7 +1047,7 @@ SubagentHandback; every tool for pausing, synchronous; and SubagentHandback, syn
 hand-back sub-agent just before it reports), `PostToolUse` (Agent, AskUserQuestion, Write, Edit, MultiEdit,
 NotebookEdit, Bash, EnterWorktree, ExitWorktree, TaskCreate, TaskUpdate, TaskList, SendMessage),
 `PostToolUseFailure` (Agent, AskUserQuestion), `SubagentStart`, `SubagentStop`, `Stop`,
-`SessionEnd`. Unknown events are ignored, so new hook types do not break it.
+`SessionEnd`, and `PermissionDenied` (optional, asynchronous; it records and answers nothing). Unknown events are ignored, so new hook types do not break it.
 `PermissionRequest` is not used, so agentmap.nvim never approves anything. It holds an agent's end
 once only to deliver a steering instruction you wrote (`steer.enabled = false` removes that), denies
 a tool call only with `steer.mode = "deny"`, and holds a tool call or an agent's end only while you
@@ -757,13 +1066,14 @@ v0.1.0 is the first public release of a tool I built for my own work; v0.1.1 add
 the light and steering; v0.1.2 adds pausing and the gate, and delivers steering when an agent tries
 to finish (or right away through the main agent) because current models may ignore text handed
 over as a tool error; for sub-agents that report through `SubagentHandback` (Claude Code's auto
-mode), whose end cannot be held, it goes through the main agent. I answer issues a few times a week, without promises.
+mode), whose end cannot be held, it goes through the main agent. v0.2.0 shows what stopped an agent
+and why (controls), removes old records on request, and lets you change the colors. I answer issues a few times a week, without promises.
 
 Planned:
 
 - **Codex** support (the provider layer is ready; only Claude Code is implemented)
 - **Custom markers** for the writing convention (`brief.markers`, reserved now)
-- Automatic cleanup of old records
+- Counts of controls across runs (which check bounced how often this month)
 - Windows-native Neovim: leave experimental after fixes
 - Per-step typical times improve as records accumulate (v0.1.1 starts recording them)
 

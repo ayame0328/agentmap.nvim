@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+# ============================================================
+#  agentmap-wrap -- runs one of your checking hooks and records its verdict (part of agentmap.nvim)
+#
+#  Usage   : agentmap-wrap [--root DIR] [--name NAME] -- <real hook command>
+#            One word after "--" runs as `sh -c <word>` (pipes, variables); two or more run as argv.
+#  Records : <run>/controls/<agent|ROOT>~<name>~<prompt_id|none>.cnt   8 bytes per run (always)
+#            <run>/hooks.jsonl  one "control" line when the verdict is not a pass, on the first run,
+#            with a note, or after 1 s or more (a "started" line too when it is still running at 1 s);
+#            at most 200 lines per .cnt file (DESIGN-v0.2-controls §4.1, §4.2)
+#  Root    : --root -> $AGENTMAP_DIR -> $AGENTFLOW_DIR -> $XDG_DATA_HOME/nvim/agentflow -> ~/.local/share/...
+#
+#  Guarantees (R1-R10)
+#    - The real hook gets the same stdin bytes, and its stdout, stderr and exit code are passed back
+#      unchanged (128+N when it died by signal N). Recording happens afterwards and never changes them.
+#    - The result is taken when the hook itself exits, as Claude Code does with a directly registered hook: a
+#      background child left holding the output is not waited for (0.2 s grace; it is left running).
+#    - SIGTERM / SIGHUP / SIGINT are forwarded to the hook's process group (SIGKILL if the hook has not ended
+#      after 2 s). Once the hook ends, whatever is left in its group gets SIGKILL and the wrapper exits 128+N.
+#    - The hook gets the environment the wrapper was started with (Python's own LC_CTYPE, PEP 538, is undone).
+#    - It never invents a verdict: when the hook cannot be started it fails like a shell would (127 / 126).
+#      It never returns 0 or 2 unless the real hook did.
+#    - Self-contained (does not import agentmap-collect). root_dir, slug_of, safe_name, redact, head, tail,
+#      now_iso, append and tool_target are copies of the collector's; tests/test_wrap.sh checks they match.
+#    - Python 3.7+ standard library only. No locks, no network, no time limit of its own.
+# ============================================================
+import sys, os, json, re, time, datetime, signal, subprocess
+
+MAX_LINE = 8000          # 1 行の上限（バイト）。記録係と同じ
+TARGET = 120
+LINE_CAP = 200           # .cnt 1 つにつき行を書く回の上限（§4.2 の大文字の数）
+STARTED_AFTER = 1.0      # これより長く動いていたら started の行を書く（秒）。通過で行を書くのは最初の 1 回とこれ以上の回
+LETTER = {"pass": "p", "block": "b", "ask": "a", "error": "e", "aborted": "t", "unknown": "u"}
+COMMON = ("session_id", "hook_event_name", "cwd", "transcript_path", "prompt_id", "agent_id", "agent_type")
+NAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+SIGS = [s for s in (getattr(signal, n, None) for n in ("SIGTERM", "SIGHUP", "SIGINT")) if s is not None]
+ST = {"res": None, "written": False, "sig": None, "child": None}  # いちばん外側の except が見る（R7）
+
+# ---- 以下 9 つは bin/agentmap-collect と同じ中身（V59。一致は tests/test_wrap.sh の (m)）
+def root_arg(argv):
+    for i, a in enumerate(argv):
+        if a == "--root" and i + 1 < len(argv) and argv[i + 1]:
+            return argv[i + 1]
+        if a.startswith("--root=") and len(a) > len("--root="):
+            return a[len("--root="):]
+    return None
+
+def root_dir(argv=None):
+    d = root_arg(argv if argv is not None else sys.argv[1:])
+    if d:
+        return os.path.expanduser(d)
+    for env in ("AGENTMAP_DIR", "AGENTFLOW_DIR"):
+        d = os.environ.get(env)
+        if d:
+            return d
+    x = os.environ.get("XDG_DATA_HOME")
+    if x:
+        return os.path.join(x, "nvim", "agentflow")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "nvim", "agentflow")
+
+def slug_of(d):
+    tp = d.get("transcript_path")
+    if isinstance(tp, str) and tp:
+        s = os.path.basename(os.path.dirname(tp))
+        if s:
+            return s
+    return re.sub(r"[^A-Za-z0-9]", "-", str(d.get("cwd") or "unknown"))
+
+def safe_name(s):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(s or "unknown"))[:128] or "unknown"
+
+SECRET_KV = re.compile(r"(?i)((?:api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization)[\"']?\s*[=:]\s*[\"']?(?:bearer\s+)?|bearer\s+)[^\s\"']+")
+SECRET_TOK = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|AIza[\w-]{30,})")
+# v0.2 で足した形（初回レビューの指摘 12）。どれも「名前・印の部分は残し、値だけ *** にする」。
+# 空白は [ \t\r\n]、値は [^ \t\r\n"'] と書く（Lua の写し providers/claude.lua の M.redact と同じ文字の範囲にするため）
+_V = r"""[^ \t\r\n"']+"""
+SECRET_MORE = [
+    # mysql / mariadb の -pVALUE（-p の直後に値が続く形だけ。`mysql -p`・`mkdir -p`・`ssh -p 22` は対象外）
+    (re.compile(r"""((?:mysql|mariadb)[^\r\n|;&]*?[ \t]-p["']?)""" + _V), r"\g<1>***"),
+    # sshpass -p VALUE、docker / podman login -p VALUE（空白で区切る形も）
+    (re.compile(r"""((?:sshpass|(?:docker|podman)[ \t]+login)[^\r\n|;&]*?[ \t]-p[ \t]*["']?)""" + _V), r"\g<1>***"),
+    # --password VALUE / --token=VALUE など（長い名前の後ろに空白か =）
+    (re.compile(r"""(?i)(--(?:password|passwd|passphrase|pass|token|secret|api-key|api_key|apikey|with-token|access-token"""
+                r"""|auth-token|client-secret|secret-key)(?:[ \t\r\n]+|=)["']?)""" + _V), r"\g<1>***"),
+    # URL の中の user:password@（https://bob:***@host）
+    (re.compile(r"""(://[^ \t\r\n/@:"']*:)[^ \t\r\n/?#"']+@"""), r"\g<1>***@"),
+    # curl の -u user:password / --user / --proxy-user / -U（コロンを含む形だけ）
+    (re.compile(r"""((?:^|[ \t\r\n])(?:-[uU][ \t\r\n]*|--(?:proxy-)?user(?:[ \t\r\n]+|=))["']?[^ \t\r\n:"']+:)""" + _V), r"\g<1>***"),
+    # *_PASS= / *_PWD= / *_KEY= と、名前が PASSWORD / PASSWD / TOKEN / SECRET で終わる代入（PGPASSWORD= も。MONKEY= は対象外）
+    (re.compile(r"""(?i)([A-Za-z0-9_]*(?:_(?:pass|pwd|key)|password|passwd|token|secret)[ \t]*=[ \t]*["']?)""" + _V), r"\g<1>***"),
+    # 鍵の名前の後ろに空白か = か : で値が続く形（aws_secret_access_key ***）
+    (re.compile(r"""(?i)((?:aws_secret_access_key|aws_session_token|secret_access_key|secret_key|client_secret|private_key"""
+                r"""|api_key|apikey|access_token|refresh_token|auth_token|session_token)(?![A-Za-z0-9_])["']?"""
+                r"""(?:[ \t]*[=:][ \t]*|[ \t]+)["']?)""" + _V), r"\g<1>***"),
+]
+
+def redact(s):
+    if not isinstance(s, str):
+        return s
+    try:
+        s = SECRET_KV.sub(lambda m: m.group(1) + "***", s)
+        for pat, rep in SECRET_MORE:
+            s = pat.sub(rep, s)
+        return SECRET_TOK.sub("***", s)
+    except Exception:
+        return "***"  # 伏せる途中で失敗したら、伏せる前の文字列は返さない
+
+def head(s, n=200):
+    if not isinstance(s, str):
+        return None
+    return redact(s[:n * 4]).replace("\r", " ").replace("\n", " ")[:n]
+
+def tail(s, n=TARGET):
+    if not isinstance(s, str):
+        return None
+    return s if len(s) <= n else "…" + s[-(n - 1):]
+
+def now_iso():
+    t = datetime.datetime.now(datetime.timezone.utc)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (t.microsecond // 1000)
+
+def append(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, data + b"\n")
+    finally:
+        os.close(fd)
+
+def tool_target(tool, ti):
+    """何を見たかの要約（DESIGN-v0.2-controls §4.4）。道具でない合図・知らない道具は None"""
+    if not isinstance(ti, dict):
+        return None
+    if tool == "Bash":
+        c = ti.get("command")
+        return redact(c.strip().split("\n", 1)[0])[:TARGET] if isinstance(c, str) else None
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Read"):
+        p = ti.get("file_path") or ti.get("notebook_path")
+        return tail(redact(p)) if isinstance(p, str) else None
+    key = {"Grep": "pattern", "Glob": "pattern", "WebFetch": "url", "Agent": "description"}.get(tool)
+    return head(ti.get(key), TARGET) if key else None
+# ---- ここまで
+
+def name_of(opts, real):
+    n = None
+    for i, a in enumerate(opts):
+        if a == "--name" and i + 1 < len(opts):
+            n = opts[i + 1]
+        elif a.startswith("--name="):
+            n = a[len("--name="):]
+    if isinstance(n, str) and NAME_OK.match(n):
+        return n
+    words = real[0].split() if len(real) == 1 else real
+    base = os.path.basename(words[0]) if words else ""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", base)[:40] or "hook"
+
+def judge(code, sig, out, err):
+    """(verdict, via, reason, note, changed_input)。DESIGN-v0.2-controls §2 の表を上から"""
+    text = lambda b: b.decode("utf-8", "replace")
+    if sig is not None:
+        return "aborted", "signal", None, None, False
+    if code == 2:
+        return "block", "exit2", head(text(err).strip(), 300), None, False
+    if code != 0:
+        return "error", "exit", head(text(err).strip(), 300), None, False
+    try:
+        j = json.loads(out) if out.strip() and len(out) < 4 * 1024 * 1024 else None
+    except Exception:
+        j = None
+    if not isinstance(j, dict):
+        return "pass", "exit0", None, None, False
+    h = j.get("hookSpecificOutput") if isinstance(j.get("hookSpecificOutput"), dict) else {}
+    dec = h.get("decision") if isinstance(h.get("decision"), dict) else {}
+    notes = [x for x in (j.get("systemMessage"), h.get("additionalContext")) if isinstance(x, str) and x.strip()]
+    note = head(" | ".join(notes), 200) if notes else None
+    changed = "updatedInput" in h or "updatedInput" in dec
+    pd, r = h.get("permissionDecision"), lambda v: head(v, 300) if isinstance(v, str) else None
+    if j.get("continue") is False:
+        v = ("block", "continue_false", r(j.get("stopReason")))
+    elif pd == "deny":
+        v = ("block", "json_deny", r(h.get("permissionDecisionReason")))
+    elif pd == "ask":
+        v = ("ask", "json_ask", r(h.get("permissionDecisionReason")))
+    elif j.get("decision") == "block":
+        v = ("block", "decision_block", r(j.get("reason")))
+    elif dec.get("behavior") == "deny":
+        v = ("block", "request_deny", r(dec.get("message")))
+    elif dec.get("behavior") == "allow":
+        v = ("pass", "request_allow", None)
+    elif pd == "allow" or j.get("decision") == "approve":
+        v = ("pass", "json_allow", r(h.get("permissionDecisionReason")))
+    elif pd is not None:
+        v = ("unknown", "json", head(str(pd), 40))
+    else:
+        v = ("pass", "json", None)
+    return v[0], v[1], v[2], note, changed
+
+class Rec:
+    """記録の置き場と 1 回ぶんの情報。payload が JSON の object で session_id があるときだけ作る"""
+    def __init__(self, root, d, name, cmd, t0):
+        self.root, self.d, self.name = root, d, name
+        self.run = os.path.join(root, "projects", safe_name(slug_of(d)), "runs", safe_name(d.get("session_id")))
+        aid, pid = d.get("agent_id"), d.get("prompt_id")
+        self.cnt = os.path.join(self.run, "controls", "%s~%s~%s.cnt" % (
+            safe_name(aid) if aid else "ROOT", name, safe_name(pid)[:40] if pid else "none"))
+        self.id = "%s-%d-%d" % (name, int(t0 * 1000), os.getpid())
+        self.cmd = tail(redact(cmd.replace("\r", " ").replace("\n", " ")))
+        self.target = tool_target(d.get("tool_name"), d.get("tool_input"))
+        self.started = False
+
+    def room(self):
+        """この .cnt に、まだ行を書いてよいか（大文字＝行を書いた回が 200 未満）"""
+        try:
+            with open(self.cnt, "rb") as f:
+                data = f.read()
+        except OSError:
+            return True
+        return sum(1 for b in data[0::8] if 65 <= b <= 90) < LINE_CAP
+
+    def line(self, ctl):
+        d = self.d
+        rec = {k: d[k] for k in COMMON if d.get(k) is not None}
+        for k in ("tool_name", "tool_use_id"):
+            if d.get(k) is not None:
+                rec[k] = d[k]
+        rec["control"] = {k: v for k, v in ctl.items() if v is not None and v is not False and v != ""}
+        rec.update({"_v": 1, "_ts": now_iso(), "_src": "claude_hook"})
+        data = json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        for k in ("note", "target", "reason"):  # 長すぎたら（ほぼ無い）中身の文から削る
+            if len(data) <= MAX_LINE:
+                break
+            rec["control"].pop(k, None)
+            data = json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        append(os.path.join(self.run, "hooks.jsonl"), data)
+
+    def start(self):
+        if self.room():
+            os.makedirs(os.path.dirname(self.cnt), exist_ok=True)
+            self.line({"id": self.id, "name": self.name, "phase": "started", "target": self.target, "cmd": self.cmd})
+            self.started = True
+
+    def done(self, verdict, via, reason, note, changed, code, sig, ms):
+        os.makedirs(os.path.dirname(self.cnt), exist_ok=True)
+        first = not os.path.exists(self.cnt) or os.path.getsize(self.cnt) == 0
+        want = verdict != "pass" or first or note or ms >= 1000 or self.started
+        write = bool(want) and self.room()
+        ch = LETTER.get(verdict, "u")
+        append(self.cnt, ((ch.upper() if write else ch) + "%06d" % min(ms, 999999)).encode("ascii"))
+        if write:
+            self.line({"id": self.id, "name": self.name, "phase": "done", "verdict": verdict, "via": via,
+                       "reason": reason, "note": note, "exit": None if sig is not None else code, "signal": sig,
+                       "ms": ms, "target": self.target, "cmd": self.cmd, "changed_input": changed})
+
+def log_error(root, e):
+    try:
+        os.makedirs(root, exist_ok=True)
+        append(os.path.join(root, "collector.log"), json.dumps(
+            {"ts": now_iso(), "error": (type(e).__name__ + ": " + str(e))[:300], "src": "agentmap-wrap"}).encode("utf-8"))
+    except Exception:
+        pass
+
+def emit(out, err):
+    """R2: 本物の stdout・stderr を同じバイト列で返す（受け手が閉じていても先へ進む）"""
+    ST["written"] = True
+    for stream, b in ((sys.stdout.buffer, out), (sys.stderr.buffer, err)):
+        try:
+            stream.write(b)
+            stream.flush()
+        except Exception:
+            pass
+
+def on_signal(signum, _frame):
+    """R4: 子（のプロセスグループ）へ同じ信号を回し、2 秒で終わらなければ SIGKILL"""
+    ST["sig"] = ST["sig"] or signum
+    c = ST["child"]
+    if c is not None:
+        kill(c, signum)
+        if hasattr(signal, "SIGALRM"):
+            signal.signal(signal.SIGALRM, lambda *_: kill(c, signal.SIGKILL))
+            signal.alarm(2)
+
+def kill(c, sig):
+    try:
+        os.killpg(c.pid, sig)
+    except Exception:
+        try:
+            c.send_signal(sig)
+        except Exception:
+            pass
+
+def code_of(rc):
+    """終了コード（R3・R4）。包みが信号を受けていれば 128+N、子が信号 N で死んだら 128+N"""
+    if ST["sig"]:
+        return 128 + ST["sig"]
+    return 128 - rc if rc < 0 else rc
+
+def collect(child, data, rec=None, root=None, t0=0.0):
+    """子の stdout・stderr を読む。STARTED_AFTER を過ぎたら started の行を 1 回書く。
+    子（hook 本体）が終わったら、裏に残った孫が出力の口を持っていても 0.2 秒（信号を受けた後は 0.5 秒）で
+    読むのをやめ、そこまでに読んだ分を返す。直に登録したときの Claude Code も本体の終了で結果を取る（B1）。
+    猶予の間も読み続けるので、本体が終わる前に書いた分は落ちない。信号を受けていたら、やめる前に子の
+    グループへ SIGKILL を送る（R4。時間切れで止められた検査の孫を残さない）。待つ間隔は 0.1 秒で、
+    子の時間に時間切れは足さない（R8）"""
+    pending, gone = rec is not None, None
+    while True:
+        wait = min(0.1, max(0.01, t0 + STARTED_AFTER - time.time())) if pending else 0.1
+        try:
+            return child.communicate(data, timeout=wait)
+        except subprocess.TimeoutExpired as e:
+            data = None
+            ended = child.poll() is not None
+            if pending and not ended and time.time() - t0 >= STARTED_AFTER:
+                pending = False
+                try:
+                    rec.start()
+                except Exception as e2:
+                    log_error(root, e2)
+            if ended:  # 本体は終わった。切り離された孫が出力の口を持ったまま残っている
+                gone = gone or time.time()
+                if time.time() - gone >= (0.5 if ST["sig"] else 0.2):
+                    if ST["sig"]:
+                        kill(child, signal.SIGKILL)
+                    return e.output or b"", e.stderr or b""
+
+def child_env():
+    """R10: 包みが受け取ったままの環境。Python は LANG が無いか C のとき起動時に LC_CTYPE=C.UTF-8 を足す
+    （PEP 538）。/proc/self/environ（exec されたときの環境）と比べ、違いが LC_CTYPE だけなら元の環境を
+    返す。/proc が無い・ほかにも違いがあるときは None（今の環境をそのまま渡す）"""
+    try:
+        with open("/proc/self/environ", "rb") as f:
+            items = f.read().split(b"\0")
+    except OSError:
+        return None
+    env = {}
+    for it in items:
+        k, sep, v = it.partition(b"=")
+        if sep and k:
+            env.setdefault(k, v)
+    now = dict(os.environb)
+    diff = {k for k in set(now) | set(env) if now.get(k) != env.get(k)}
+    return env if diff == {b"LC_CTYPE"} else None
+
+def main(argv):
+    if "--" not in argv or not [w for w in argv[argv.index("--") + 1:] if w.strip()]:
+        sys.stderr.write("agentmap-wrap: no hook command given\n")
+        return 1
+    cut = argv.index("--")
+    opts, real = argv[:cut], argv[cut + 1:]
+    cmd = ["sh", "-c", real[0]] if len(real) == 1 else real
+    ST["cmd"] = cmd
+    for s in SIGS:
+        signal.signal(s, on_signal)
+    raw = ST["raw"] = sys.stdin.buffer.read()
+    t0 = time.time()
+    rec, root = None, None
+    try:
+        root = root_dir(opts)
+        d = json.loads(raw)
+        if isinstance(d, dict) and d.get("session_id"):
+            rec = Rec(root, d, name_of(opts, real), real[0] if len(real) == 1 else " ".join(real), t0)
+    except Exception:
+        rec = None
+    try:
+        kw = {}
+        if os.name == "posix":  # 子を自分のプロセスグループに入れ、信号をパイプの先の孫まで届ける（R4）
+            kw = {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
+            kw["env"] = child_env()
+        child = ST["child"] = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, **kw)
+    except OSError as e:  # R6: シェルと同じ終了コード
+        code = 127 if isinstance(e, (FileNotFoundError, NotADirectoryError)) else 126
+        msg = "agentmap-wrap: cannot run %s: %s\n" % (" ".join(real), e.strerror or e)
+        ST["res"] = (code, b"", msg.encode("utf-8", "replace"))
+        emit(b"", ST["res"][2])
+        if rec:
+            try:
+                rec.done("error", "spawn", head(e.strerror or str(e), 300), None, False, code, None,
+                         int((time.time() - t0) * 1000))
+            except Exception as e2:
+                log_error(root, e2)
+        return code
+    if ST["sig"]:  # 起動の直前に信号を受けていた
+        on_signal(ST["sig"], None)
+    out, err = collect(child, raw, rec, root, t0)
+    if ST["sig"]:  # R4: 本体が出力の口を閉じて終わった後も、グループに残った孫は止める
+        kill(child, signal.SIGKILL)
+    rc = child.returncode
+    code = code_of(rc)
+    sig = ST["sig"] or (-rc if rc < 0 else None)
+    ST["res"] = (code, out, err)
+    emit(out, err)
+    if rec:
+        try:  # R5
+            rec.done(*judge(rc, sig, out, err), code=rc if sig is None else code, sig=sig,
+                     ms=int((time.time() - t0) * 1000))
+        except Exception as e:
+            log_error(root, e)
+    return code
+
+if __name__ == "__main__":
+    try:
+        rc = main(sys.argv[1:])
+    except BaseException:  # R7: 本物の結果が分かっていればそれを返す。0 と 2 を作らない
+        rc = 1
+        try:
+            if ST["res"] is not None:
+                rc = ST["res"][0]
+                if not ST["written"]:
+                    emit(ST["res"][1], ST["res"][2])
+            elif ST.get("child") is not None:  # 子は動いている。本物の結果を待って返す（R7）
+                c = ST["child"]
+                try:
+                    out, err = collect(c, ST.get("raw"))
+                except ValueError:  # 入力はもう渡し始めている
+                    out, err = collect(c, None)
+                rc = code_of(c.returncode)
+                emit(out, err)
+            elif ST.get("cmd"):
+                raw = ST.get("raw")
+                p = subprocess.run(ST["cmd"], input=sys.stdin.buffer.read() if raw is None else raw,
+                                   capture_output=True)
+                emit(p.stdout, p.stderr)
+                rc = 128 - p.returncode if p.returncode < 0 else p.returncode
+            else:
+                sys.stderr.write("agentmap-wrap: internal error\n")
+        except BaseException:
+            try:
+                sys.stderr.write("agentmap-wrap: internal error\n")
+                sys.stderr.flush()
+            except BaseException:
+                pass
+            rc = 1
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    os._exit(rc)

@@ -446,4 +446,264 @@ do
   t.ok(type(r1) == "string" and r1:find("b.txt", 1, true) ~= nil, "再開した子の報告は 2 回目（b.txt）")
 end
 
+-- ---------- 制御（DESIGN-v0.2-controls §4.5・§3.3） ----------
+do
+  -- (1) 包みの行と PermissionDenied の行（W1a の fixture。無ければ §4.1 の 4 行と同じ内容をここで使う）
+  local CL = {
+    '{"session_id":"s1","hook_event_name":"PreToolUse","cwd":"/home/user/work/demo","transcript_path":"/home/user/.claude/projects/-home-user-work-demo/s1.jsonl","prompt_id":"p1","agent_id":"a1","tool_name":"Bash","tool_use_id":"toolu_01","control":{"id":"protect-folders-1795810154915-4242","name":"protect-folders","phase":"done","verdict":"block","via":"json_deny","reason":"protect-folders: rm -rf ./build/cache would delete inside the protected folder build/ (PROTECTED[2]). Nothing was deleted. If this deletion is needed, ask the user to run it.","exit":0,"ms":3,"target":"rm -rf ./build/cache","cmd":"/home/user/.claude/hooks/protect-folders.py"},"_v":1,"_ts":"2026-11-28T05:12:33.120Z","_src":"claude_hook"}',
+    '{"session_id":"s1","hook_event_name":"Stop","cwd":"/home/user/work/demo","prompt_id":"p1","control":{"id":"run-tests-1795810160000-4250","name":"run-tests","phase":"started","cmd":"make test"},"_v":1,"_ts":"2026-11-28T05:12:40.300Z","_src":"claude_hook"}',
+    '{"session_id":"s1","hook_event_name":"Stop","cwd":"/home/user/work/demo","prompt_id":"p1","control":{"id":"run-tests-1795810160000-4250","name":"run-tests","phase":"done","verdict":"aborted","via":"signal","signal":15,"ms":30012,"cmd":"make test"},"_v":1,"_ts":"2026-11-28T05:13:10.012Z","_src":"claude_hook"}',
+    '{"session_id":"s1","hook_event_name":"PermissionDenied","cwd":"/home/user/work/demo","prompt_id":"p1","agent_id":"a1","tool_name":"Bash","tool_use_id":"toolu_02","reason_head":"[Expose Local Services]","target":"python3 -m http.server 8000 --bind 0.0.0.0","keys":["agent_id","agent_type","cwd","hook_event_name","permission_mode","prompt_id","reason","session_id","tool_input","tool_name","tool_use_id","transcript_path"],"_v":1,"_ts":"2026-11-28T05:14:02.000Z","_src":"claude_hook"}',
+  }
+  if vim.fn.filereadable(FIX .. "/hooks_controls.jsonl") == 1 then
+    CL = vim.fn.readfile(FIX .. "/hooks_controls.jsonl")
+  end
+  local R = {}
+  for i, l in ipairs(CL) do R[i] = dec(l) end
+  t.eq(#R, 4, "hooks_controls: 4 行")
+  local e1 = claude.normalize_hook(R[1])
+  t.eq(#e1, 1, "control 行（done）→ 1 件だけ（tool_used などは作らない）")
+  t.eq({ e1[1].event, e1[1].control_id, e1[1].kind, e1[1].wrapped, e1[1].source },
+    { "control_recorded", "w:protect-folders-1795810154915-4242", "hook", true, "wrap" }, "control_recorded の形")
+  t.eq({ e1[1].agent_id, e1[1].hook_event, e1[1].tool_name, e1[1].tool_use_id, e1[1].prompt_id },
+    { "a1", "PreToolUse", "Bash", "toolu_01", "p1" }, "agent_id・hook_event・道具・prompt_id")
+  t.eq({ e1[1].name, e1[1].verdict, e1[1].via, e1[1].exit, e1[1].ms, e1[1].target, e1[1].cmd },
+    { "protect-folders", "block", "json_deny", 0, 3, "rm -rf ./build/cache", "/home/user/.claude/hooks/protect-folders.py" },
+    "control の項目はそのまま")
+  t.eq(e1[1].phase, nil, "phase は渡さない")
+  t.eq(e1[1].ts, "2026-11-28T05:12:33.120Z", "ts = _ts")
+  local e2 = claude.normalize_hook(R[2])
+  t.eq({ #e2, e2[1].event, e2[1].agent_id, e2[1].hook_event }, { 1, "control_started", "ROOT", "Stop" },
+    "phase started → control_started（agent_id が無ければ ROOT。turn_ended は作らない）")
+  local e3 = claude.normalize_hook(R[3])
+  t.eq({ #e3, e3[1].event, e3[1].control_id, e3[1].verdict, e3[1].signal }, { 1, "control_recorded", e2[1].control_id, "aborted", 15 },
+    "done（aborted）は started と同じ id")
+  local e4 = claude.normalize_hook(R[4])
+  t.eq(#e4, 1, "PermissionDenied → 1 件")
+  t.eq({ e4[1].event, e4[1].control_id, e4[1].kind, e4[1].by, e4[1].verdict, e4[1].source },
+    { "control_recorded", "p:toolu_02", "permission", "auto_mode", "deny", "hook" }, "PermissionDenied → p:<tool_use_id>")
+  t.eq({ e4[1].reason, e4[1].target, e4[1].tool_name, e4[1].agent_id }, { "[Expose Local Services]", "python3 -m http.server 8000 --bind 0.0.0.0", "Bash", "a1" },
+    "reason = reason_head、target、道具、箱")
+  local nt = vim.deepcopy(R[4]); nt.tool_use_id = nil
+  t.eq(claude.normalize_hook(nt)[1].control_id, "p:2026-11-28T05:14:02.000Z", "tool_use_id が無ければ p:<_ts>")
+  local bad = vim.deepcopy(R[1]); bad.control.id = nil
+  t.eq(#claude.normalize_hook(bad), 0, "control.id が無い行は何も作らない")
+
+  -- (2) transcript から拾う（§3.3 の表の全行。fixture は採取物を匿名化したもの）
+  local TC = FIX .. "/transcript_controls.jsonl"
+  local idx = claude.agent_steps(TC, nil)
+  local by = {}
+  for _, c in ipairs(idx.controls) do by[c.control_id] = c end
+  t.eq(#idx.controls, 16, "transcript_controls: 制御 16 件（通過・hook_success・自分の記録係と包みの attachment は拾わない）")
+  local c1 = by["h:toolu_01BWpfJ6K1ALv2yEj2EnNvzA"]
+  t.eq(c1 and { c1.kind, c1.wrapped, c1.verdict, c1.via, c1.hook_event, c1.cmd, c1.tool_name, c1.target },
+    { "hook", false, "block", "transcript", "PreToolUse", "/home/user/.claude/hooks/multi.sh", "Bash", "echo case-exit2" },
+    "C1（exit 2）→ 包んでいない hook の block、cmd は [] の中、道具の名前と target は輪から")
+  t.eq(c1 and c1.reason, "probe-check: blocked by exit code 2 (reason on stderr) [marker case-exit2]", "C1 の reason（[]: の後ろ）")
+  local c2 = by["h:toolu_01CcywB6DfWRZ9eJhfQUuqZk"]
+  t.eq(c2 and { c2.verdict, c2.cmd, c2.reason }, { "block", nil, "probe-check: denied by JSON permissionDecision [marker case-deny]" },
+    "C2（JSON deny）→ cmd なし、残り全部が reason")
+  t.ok(by["h:toolu_01RN4jPyt79H3MURL7UvVNUE"] ~= nil, "C3（旧式 block）も hook の block")
+  local c5 = by["h:6d877f5f-6006-4682-914b-720078d412cc"]
+  t.eq(c5 and { c5.verdict, c5.exit, c5.ms, c5.tool_use_id, c5.tool_name, c5.target },
+    { "error", 1, 3, "toolu_0114FvUzxVamF4cJTTHLD9pT", "Bash", "echo case-err1" }, "C5（exit 1）→ error、exit・ms、h:<行の uuid>")
+  t.matches(c5 and c5.reason, "crashed with exit 1", "C5 の reason = stderr")
+  local c6 = by["h:1fc3a8ba-160e-46bb-9782-d1941710ad13"]
+  t.eq(c6 and { c6.verdict, c6.ms, c6.timeout_ms }, { "aborted", 4004, 4000 }, "C6（時間切れ）→ aborted、ms・timeout_ms")
+  local c8 = by["h:98e8004a-d7a6-4e75-9cec-df8e94b1e319"]
+  t.eq(c8 and { c8.verdict, c8.hook_event, c8.tool_use_id, c8.cmd },
+    { "block", "Stop", nil, "/home/user/.claude/hooks/stop_once.sh /home/user/work/demo" },
+    "C8（Stop の block）→ hook_event Stop、tool_use_id なし、cmd は blockingError.command")
+  t.matches(c8 and c8.reason, "^probe%-check: before you finish", "C8 の reason = blockingError.blockingError")
+  local c12 = by["p:toolu_017DRKz5t9RUkMeSjGqtMYeo"]
+  t.eq(c12 and { c12.kind, c12.by, c12.verdict, c12.tool_name, c12.target, c12.reason },
+    { "permission", "rule", "deny", "Bash", "rm c.txt", "Permission to use Bash with command rm c.txt has been denied." },
+    "C12（permissions.deny）→ permission、by rule")
+  local c13 = by["p:toolu_01NnYqLyunhrQRKscrcwsYHT"]
+  t.eq(c13 and { c13.by, c13.verdict, c13.tool_name, c13.target, c13.sub }, { "user", "deny", "Write", "/home/user/work/demo/a.txt", nil },
+    "C13（許可が出せない）→ by user、Write の file_path")
+  local c14 = by["p:toolu_01TKUvGzHu7T5M1fCDMgk6as"]
+  t.eq(c14 and { c14.by, c14.sub, c14.reason }, { "user", "before_run", "The user doesn't want to proceed with this tool use." },
+    "C14（対話で No）→ before_run、reason は本文の最初の 1 文")
+  local c15 = by["p:toolu_fix0000000000000001"]
+  t.eq(c15 and { c15.by, c15.verdict, c15.reason, c15.target }, { "auto_mode", "deny", "[Expose Local Services]", "python3 -m http.server 8000 --bind 0.0.0.0" },
+    "C15（分類器）→ reason は Reason: から . If you have の手前まで")
+  local cx = by["p:toolu_fix0000000000000002"]
+  t.eq(cx and cx.reason, "The server-side auto mode classifier judged this action dangerous (it gave no explanation)", "Reason: が無ければ本文の先頭")
+  t.eq(cx and cx.target, "https://example.com/collect?token=***", "target の秘密は伏せる")
+  t.eq(by["p:toolu_fix0000000000000003"].sub, "unavailable", "automode-unavailable → sub unavailable")
+  t.eq(by["p:toolu_fix0000000000000004"].sub, "no_verdict", "automode-parsing-error → sub no_verdict")
+  local cu = by["p:toolu_fix0000000000000005"]
+  t.eq(cu and { cu.by, cu.reason, cu.sub }, { "user", "use the staging config instead, token=***", "before_run" }, "userFeedback が reason（秘密は伏せる）")
+  local cc = by["p:toolu_fix0000000000000006"]
+  t.eq(cc and { cc.by, cc.verdict }, { "user", "cancelled" }, "cancelled → by user、verdict cancelled")
+  local co = by["p:toolu_fix0000000000000007"]
+  t.eq(co and { co.by, co.sub, co.verdict }, { "other", "something-new", "deny" }, "知らない語 → by other、sub にその語")
+  for _, c in ipairs(idx.controls) do
+    t.ok(not (c.cmd or ""):find("agentmap%-") , "自分の記録係・包みの command は拾わない: " .. c.control_id)
+  end
+  t.eq(c12 and c12.prompt_id, "f1c00000-0000-4000-8000-0000000000aa", "prompt_id = 行の promptId")
+  t.eq(c12 and c12.ts, "2026-11-28T05:20:17.000Z", "ts = 行の timestamp")
+  -- PII が fixture に残っていない。名前はこのファイルに書かず、実行している環境から取って比べる
+  local raw = table.concat(vim.fn.readfile(TC), "\n")
+  for home in raw:gmatch("/home/([^/\"\\]*)") do
+    t.eq(home, "user", "fixture のホームのパスは /home/user/ だけ")
+  end
+  t.ok(not raw:find("/Users/", 1, true) and not raw:find("\\Users\\", 1, true), "fixture に Mac・Windows のユーザーのフォルダが無い")
+  local pw = (vim.uv or vim.loop).os_get_passwd() or {}
+  local mine = { os.getenv("USER"), os.getenv("LOGNAME"), pw.username, pw.homedir, (vim.uv or vim.loop).os_homedir() }
+  for _, w in ipairs(mine) do
+    if type(w) == "string" and #w >= 3 and w ~= "user" and w ~= "/home/user" then
+      t.ok(not raw:find(w, 1, true), "fixture に実行している環境のユーザー名・ホームが無い")
+    end
+  end
+  -- (3) 2 回目の呼び出しで同じものを返さない・途中で切れた最後の行は次回・輪に無い道具は名前なし
+  local TD = vim.fn.tempname()
+  vim.fn.mkdir(TD, "p")
+  local tp = TD .. "/t.jsonl"
+  local lines = vim.fn.readfile(TC)
+  local f = assert(io.open(tp, "wb"))
+  for i = 1, 4 do f:write(lines[i] .. "\n") end -- 通過・C1 の呼び出しと拒否
+  f:close()
+  local ix = claude.agent_steps(tp, nil)
+  local n1 = #ix.controls
+  t.eq(n1, 1, "4 行目まで → C1 の 1 件")
+  ix.controls = {}
+  ix = claude.agent_steps(tp, ix)
+  t.eq(#ix.controls, 0, "増えていなければ 2 回目は何も返さない")
+  -- C2 の拒否の行を途中まで書く
+  f = assert(io.open(tp, "ab"))
+  f:write(lines[5] .. "\n" .. lines[6]:sub(1, 50))
+  f:close()
+  ix = claude.agent_steps(tp, ix)
+  t.eq(#ix.controls, 0, "書きかけの最後の行は次回に回す")
+  f = assert(io.open(tp, "ab"))
+  f:write(lines[6]:sub(51) .. "\n")
+  f:close()
+  ix = claude.agent_steps(tp, ix)
+  t.eq(#ix.controls == 1 and ix.controls[1].control_id, "h:toolu_01CcywB6DfWRZ9eJhfQUuqZk", "書き終わったら拾う")
+  t.eq(ix.controls[1] and ix.controls[1].tool_name, "Bash", "輪から道具の名前")
+  -- 呼び出しの行が 8 行より前にある拒否：道具は「記録なし」
+  local tp2 = TD .. "/t2.jsonl"
+  f = assert(io.open(tp2, "wb"))
+  f:write(lines[23] .. "\n") -- C15 の呼び出し（toolu_fix…01）
+  for i = 1, 9 do
+    f:write(('{"type":"assistant","message":{"id":"m%d","content":[{"type":"tool_use","id":"toolu_pad%d","name":"Read","input":{"file_path":"/x"}}]},"uuid":"u%d"}'):format(i, i, i) .. "\n")
+  end
+  f:write(lines[24] .. "\n") -- C15 の拒否
+  f:close()
+  local ix2 = claude.agent_steps(tp2, nil)
+  t.eq(#ix2.controls, 1, "拒否 1 件")
+  t.eq({ ix2.controls[1].tool_name, ix2.controls[1].target }, { nil, nil }, "輪に無ければ tool_name == nil")
+  t.eq(#ix2.tool_ring, 8, "輪は 8 行まで")
+  -- opts.controls = false なら拾わない
+  local ix3 = claude.agent_steps(TC, nil, { controls = false })
+  t.eq(ix3.controls, nil, "opts.controls = false → 拾わない")
+  vim.fn.delete(TD, "rf")
+
+  -- (4) redact は収集係と同じ形
+  t.eq(claude.redact("x token=abc123 Authorization: Bearer zzz sk-abcdefghijkl ghp_" .. ("a"):rep(24)),
+    "x token=*** Authorization: Bearer *** *** ***", "redact（収集係の redact() と同じ結果）")
+  -- (4b) 初回レビューの指摘 12 の形と「伏せない」例。tests/test_wrap.sh (m) の REDACT_CASES と同じ表
+  local REDACT_CASES = {
+    { "mysql -u root -phunter2 appdb", "mysql -u root -p*** appdb" },
+    { "mysqldump -uroot -p'hunter2' db", "mysqldump -uroot -p'***' db" },
+    { "mysql -u root -p appdb", "mysql -u root -p appdb" },
+    { "sshpass -p hunter2 ssh -p 22 u@h", "sshpass -p *** ssh -p 22 u@h" },
+    { "docker login -u bob -p hunter2 reg.invalid", "docker login -u bob -p *** reg.invalid" },
+    { "x --password hunter2 --passwd hunter2 --pass hunter2", "x --password *** --passwd *** --pass ***" },
+    { "x --token hunter2 --secret hunter2 --api-key hunter2 --with-token hunter2",
+      "x --token *** --secret *** --api-key *** --with-token ***" },
+    { "x --password=hunter2 --TOKEN=hunter2", "x --password=*** --TOKEN=***" },
+    { "git clone https://bob:hunter2@example.invalid/r.git", "git clone https://bob:***@example.invalid/r.git" },
+    { "curl https://:hunter2@h/x", "curl https://:***@h/x" },
+    { "curl -u bob:hunter2 https://h/", "curl -u bob:*** https://h/" },
+    { "curl -ubob:hunter2 --user bob:hunter2 h", "curl -ubob:*** --user bob:*** h" },
+    { "DB_PASS=hunter2 ./run", "DB_PASS=*** ./run" },
+    { "APP_KEY=hunter2 DB_PASSWORD=hunter2 MYSQL_PWD=hunter2 MY_SECRET='hunter2' API_TOKEN=hunter2",
+      "APP_KEY=*** DB_PASSWORD=*** MYSQL_PWD=*** MY_SECRET='***' API_TOKEN=***" },
+    { "aws configure set aws_secret_access_key AbC123", "aws configure set aws_secret_access_key ***" },
+    { "aws_secret_access_key = AbC123 client_secret: AbC123", "aws_secret_access_key = *** client_secret: ***" },
+    { "Permission denied: mysql -phunter2 db | curl -u bob:hunter2 h", "Permission denied: mysql -p*** db | curl -u bob:*** h" },
+    { "PGPASSWORD=hunter2 psql; GITHUBTOKEN=hunter2 XPASSWD=hunter2 MYSECRET = hunter2",
+      "PGPASSWORD=*** psql; GITHUBTOKEN=*** XPASSWD=*** MYSECRET = ***" },
+    { "PASSWORD_FILE=/run/x TOKENIZER=bert MONKEY=banana BYPASS=1", "PASSWORD_FILE=/run/x TOKENIZER=bert MONKEY=banana BYPASS=1" },
+    -- 伏せない例
+    { "mkdir -p dir", "mkdir -p dir" },
+    { "ssh -p 22 host", "ssh -p 22 host" },
+    { "cp -p a b && cp -pr a b && tar -pxvf a.tar", "cp -p a b && cp -pr a b && tar -pxvf a.tar" },
+    { "grep -P 'a+' f", "grep -P 'a+' f" },
+    { "git add -u && sort -u f && ps -u root && curl -u bob h", "git add -u && sort -u f && ps -u root && curl -u bob h" },
+    { "mysql --port 3306 -P3306", "mysql --port 3306 -P3306" },
+    { "http://host:8080/path", "http://host:8080/path" },
+    { "api_keys are rotated; DB_PASSWORD_FILE=/run/x --token-file /x", "api_keys are rotated; DB_PASSWORD_FILE=/run/x --token-file /x" },
+  }
+  local inputs = {}
+  for _, c in ipairs(REDACT_CASES) do
+    inputs[#inputs + 1] = c[1]
+    local r = claude.redact(c[1])
+    t.eq(r, c[2], "redact（指摘 12）: " .. c[1])
+    t.ok(not r:find("hunter2", 1, true) and not r:find("AbC123", 1, true), "偽の秘密が残らない: " .. c[1])
+  end
+  -- 収集係・包み（Python）に同じ入力を通して、Lua と 1 字も違わないこと（python3 が無ければ飛ばす）
+  if vim.fn.executable("python3") == 1 then
+    local root = vim.fn.fnamemodify(vim.g.agentmap_test_dir, ":h")
+    local extra = { "", "plain", "token=abc", "Bearer xyz.abc", "api_key: 'sk-1234567890ab'", "日本語の文字列。password=秘密",
+      "line1\nline2 token: t", "authorization=Basic%20abc", "x token=abc123 Authorization: Bearer zzz sk-abcdefghijkl" }
+    for _, x in ipairs(extra) do inputs[#inputs + 1] = x end
+    local py = [==[
+import json, sys, importlib.machinery, importlib.util
+def load(p, n):
+    l = importlib.machinery.SourceFileLoader(n, p); s = importlib.util.spec_from_loader(n, l)
+    m = importlib.util.module_from_spec(s); l.exec_module(m); return m
+xs = json.load(sys.stdin)
+print(json.dumps([[load(sys.argv[1], "c").redact(x) for x in xs], [load(sys.argv[2], "w").redact(x) for x in xs]]))
+]==]
+    local res = vim.system({ "python3", "-B", "-c", py, root .. "/bin/agentmap-collect", root .. "/bin/agentmap-wrap" },
+      { stdin = vim.json.encode(inputs) }):wait()
+    local out = res.code == 0 and vim.json.decode(res.stdout) or nil
+    t.ok(out ~= nil, "python3 で収集係・包みの redact を呼べる")
+    if out then
+      local lua_out = {}
+      for i, x in ipairs(inputs) do lua_out[i] = claude.redact(x) end
+      t.eq(out[1], lua_out, "redact: 収集係（Python）と Lua が同じ出力（" .. #inputs .. " 入力）")
+      t.eq(out[2], lua_out, "redact: 包み（Python）と Lua が同じ出力（" .. #inputs .. " 入力）")
+    end
+  else
+    t.skip("redact の Python との突き合わせ（python3 が無い）")
+  end
+  -- (4c) 伏せる途中で失敗したら *** を返す（伏せる前の文字列を返さない。指摘 11）
+  local orig_sub = vim.fn.substitute
+  vim.fn.substitute = function() error("boom") end
+  local failed = claude.redact("token=hunter2")
+  vim.fn.substitute = orig_sub
+  t.eq(failed, "***", "redact: 失敗したら ***（指摘 11）")
+
+  -- (5) permission-rule の hook の拒否のうち、包み越し・agentmap 自身の分は拾わない（初回レビューの指摘 3・4）
+  local function deny_line(tuid, body)
+    return vim.json.encode({ type = "user", promptId = "p1", uuid = "u-" .. tuid, timestamp = "2026-11-28T06:00:00.000Z",
+      toolDenialKind = "permission-rule",
+      message = { role = "user", content = { { type = "tool_result", tool_use_id = tuid, is_error = true, content = body } } } })
+  end
+  local function scan(body)
+    local ix = { controls = {}, tool_ring = {} }
+    claude._scan_control_line(deny_line("toolu_r1", body), ix)
+    return ix.controls
+  end
+  t.eq(#scan("PreToolUse:Bash hook error: [/opt/p/bin/agentmap-wrap --root /r --name pf -- /h/pf.py]: pf: blocked"), 0,
+    "包み越しの exit 2（[...] に agentmap-wrap）→ 拾わない（包みの行と .cnt が正本。200 行を超えても二重にしない）")
+  t.eq(#scan("PreToolUse:Bash hook error: [python3 /opt/p/bin/agentmap-collect]: [AgentMap] Steering instruction from the user"), 0,
+    "記録係の exit 2（[...] に agentmap-collect）→ 拾わない")
+  t.eq(#scan("PreToolUse:Bash hook error: [AgentMap] Steering instruction from the user, typed in Neovim (AgentMap) while you were working:\nuse docs/v3"), 0,
+    "agentmap 自身の JSON deny（理由が [AgentMap] で始まる）→ 拾わない（修正指示は state の fix で数える）")
+  t.eq(#scan("PreToolUse:SubagentHandback hook error: [AgentMap] Instruction from the user, typed in Neovim (AgentMap) while you were working. It reaches you now, just before you hand back your report:\nx"), 0,
+    "steer.handback = deny の配達 → 拾わない")
+  local keep = scan("PreToolUse:Bash hook error: probe-check: denied by JSON permissionDecision")
+  t.eq(#keep == 1 and keep[1].control_id, "h:toolu_r1", "包んでいない hook の JSON deny は今までどおり h:<tool_use_id>")
+  local keep2 = scan("PreToolUse:Bash hook error: [/h/multi.sh]: probe-check: blocked")
+  t.eq(#keep2 == 1 and keep2[1].cmd, "/h/multi.sh", "包んでいない hook の exit 2 は今までどおり cmd つき")
+  local keep3 = scan("PreToolUse:Bash hook error: [AgentMapX] not ours")
+  t.eq(#keep3, 1, "[AgentMap] の後ろが空白でなければ agentmap の文ではない")
+end
+
 t.done()

@@ -45,7 +45,10 @@ function M.check(src)
     local where = ("%d 行目"):format(i)
     if line:match("^%s*$") then goto continue end
     if first then
-      if not line:match("^flowchart LR$") then errs[#errs + 1] = where .. ": 1 行目が flowchart LR ではない" end
+      -- 向きは LR（左→右）か TD（上→下。既定の direction = "down" のとき。DESIGN-v0.2-vertical §9.3・付録 F の 4）
+      if not (line:match("^flowchart LR$") or line:match("^flowchart TD$")) then
+        errs[#errs + 1] = where .. ": 1 行目が flowchart LR / TD ではない"
+      end
       first = false
       goto continue
     end

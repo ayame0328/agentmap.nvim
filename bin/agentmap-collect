@@ -30,6 +30,8 @@
 #            with the matcher SubagentHandback and "--handback relay|deny": it waits for a pause of any "at",
 #            and with "deny" hands pending instructions over as the deny reason (a tool result). The matcher-less
 #            PreToolUse hook (no --handback) leaves SubagentHandback alone, so nothing waits twice.
+#  PermissionDenied (auto mode classifier denials, DESIGN-v0.2-controls §3.2): recorded as tool_name,
+#            tool_use_id, reason_head, target and keys (the payload's field names); never answered.
 #  Root    : --root -> $AGENTMAP_DIR -> $AGENTFLOW_DIR (deprecated) ->
 #            $XDG_DATA_HOME/nvim/agentflow -> ~/.local/share/nvim/agentflow
 #            (the folder name stays "agentflow" so existing records keep working)
@@ -151,13 +153,41 @@ def safe_name(s):
 
 SECRET_KV = re.compile(r"(?i)((?:api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization)[\"']?\s*[=:]\s*[\"']?(?:bearer\s+)?|bearer\s+)[^\s\"']+")
 SECRET_TOK = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|AIza[\w-]{30,})")
+# v0.2 で足した形（初回レビューの指摘 12）。どれも「名前・印の部分は残し、値だけ *** にする」。
+# 空白は [ \t\r\n]、値は [^ \t\r\n"'] と書く（Lua の写し providers/claude.lua の M.redact と同じ文字の範囲にするため）
+_V = r"""[^ \t\r\n"']+"""
+SECRET_MORE = [
+    # mysql / mariadb の -pVALUE（-p の直後に値が続く形だけ。`mysql -p`・`mkdir -p`・`ssh -p 22` は対象外）
+    (re.compile(r"""((?:mysql|mariadb)[^\r\n|;&]*?[ \t]-p["']?)""" + _V), r"\g<1>***"),
+    # sshpass -p VALUE、docker / podman login -p VALUE（空白で区切る形も）
+    (re.compile(r"""((?:sshpass|(?:docker|podman)[ \t]+login)[^\r\n|;&]*?[ \t]-p[ \t]*["']?)""" + _V), r"\g<1>***"),
+    # --password VALUE / --token=VALUE など（長い名前の後ろに空白か =）
+    (re.compile(r"""(?i)(--(?:password|passwd|passphrase|pass|token|secret|api-key|api_key|apikey|with-token|access-token"""
+                r"""|auth-token|client-secret|secret-key)(?:[ \t\r\n]+|=)["']?)""" + _V), r"\g<1>***"),
+    # URL の中の user:password@（https://bob:***@host）
+    (re.compile(r"""(://[^ \t\r\n/@:"']*:)[^ \t\r\n/?#"']+@"""), r"\g<1>***@"),
+    # curl の -u user:password / --user / --proxy-user / -U（コロンを含む形だけ）
+    (re.compile(r"""((?:^|[ \t\r\n])(?:-[uU][ \t\r\n]*|--(?:proxy-)?user(?:[ \t\r\n]+|=))["']?[^ \t\r\n:"']+:)""" + _V), r"\g<1>***"),
+    # *_PASS= / *_PWD= / *_KEY= と、名前が PASSWORD / PASSWD / TOKEN / SECRET で終わる代入（PGPASSWORD= も。MONKEY= は対象外）
+    (re.compile(r"""(?i)([A-Za-z0-9_]*(?:_(?:pass|pwd|key)|password|passwd|token|secret)[ \t]*=[ \t]*["']?)""" + _V), r"\g<1>***"),
+    # 鍵の名前の後ろに空白か = か : で値が続く形（aws_secret_access_key ***）
+    (re.compile(r"""(?i)((?:aws_secret_access_key|aws_session_token|secret_access_key|secret_key|client_secret|private_key"""
+                r"""|api_key|apikey|access_token|refresh_token|auth_token|session_token)(?![A-Za-z0-9_])["']?"""
+                r"""(?:[ \t]*[=:][ \t]*|[ \t]+)["']?)""" + _V), r"\g<1>***"),
+]
 
 
 def redact(s):
     """鍵やパスワードらしい部分を *** にする（記録に秘密を残さないため）"""
     if not isinstance(s, str):
         return s
-    return SECRET_TOK.sub("***", SECRET_KV.sub(lambda m: m.group(1) + "***", s))
+    try:
+        s = SECRET_KV.sub(lambda m: m.group(1) + "***", s)
+        for pat, rep in SECRET_MORE:
+            s = pat.sub(rep, s)
+        return SECRET_TOK.sub("***", s)
+    except Exception:
+        return "***"  # 伏せる途中で失敗したら、伏せる前の文字列は返さない
 
 
 def head(s, n=HEAD):
@@ -324,6 +354,21 @@ def tail(s, n=TARGET):
 def now_iso():
     t = datetime.datetime.now(datetime.timezone.utc)
     return t.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (t.microsecond // 1000)
+
+
+def tool_target(tool, ti):
+    """何を見たかの要約（DESIGN-v0.2-controls §4.4）。道具でない合図・知らない道具は None。
+    bin/agentmap-wrap にも同じ中身がある（一致は tests/test_wrap.sh の (m)）。PostToolUse の target は今の切り方のまま"""
+    if not isinstance(ti, dict):
+        return None
+    if tool == "Bash":
+        c = ti.get("command")
+        return redact(c.strip().split("\n", 1)[0])[:TARGET] if isinstance(c, str) else None
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Read"):
+        p = ti.get("file_path") or ti.get("notebook_path")
+        return tail(redact(p)) if isinstance(p, str) else None
+    key = {"Grep": "pattern", "Glob": "pattern", "WebFetch": "url", "Agent": "description"}.get(tool)
+    return head(ti.get(key), TARGET) if key else None
 
 
 def agent_input(ti):
@@ -503,6 +548,15 @@ def build(d):
             e = d.get("stderr") if isinstance(d.get("stderr"), str) else (None if e is None else str(e))
         if e is not None:
             rec["error_head"] = head(e)
+    elif ev == "PermissionDenied":
+        # auto モードの分類器の拒否（DESIGN-v0.2-controls §3.2）。道具の入力は target の要約だけ。
+        # keys は payload の項目名（実物との照合用。C16）。答えは返さない（retry を返さない）
+        rec["tool_name"] = tool
+        rec["tool_use_id"] = d.get("tool_use_id")
+        if isinstance(d.get("reason"), str):
+            rec["reason_head"] = head(d["reason"], 300)
+        rec["target"] = tool_target(tool, d.get("tool_input"))
+        rec["keys"] = sorted(str(k)[:40] for k in d.keys())[:30]
     elif ev == "SubagentStart":
         m = read_meta(d)
         if m:

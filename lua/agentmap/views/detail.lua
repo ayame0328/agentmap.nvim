@@ -316,6 +316,93 @@ end
 
 -- extra = { branch = "…", width = 列数, now = 秒, stats = stats.load() の結果（無ければ読む）,
 --           notes = { {ts, kind = "note"|"tool", text, tool, target}, … } | nil（transcript が読めないとき） }
+--- The "■ Controls" section of the detail view (DESIGN-v0.2-controls §6.2): the summary, up to
+--- detail.controls_max controls that were not passes (newest first) with their reason, and one line of
+--- passes per control. Nothing when the box has no control, except on ROOT while no wrapped check hook is
+--- registered (extra.wrapped_hooks, else hooks.foreign_hooks()): one line pointing to :AgentMapWrap.
+--- The summary and the list hold only what hooks and permissions decided; the user's own gates, pauses and
+--- instructions are one line of their own at the end ("Your gates, pauses and instructions: gate 1 · …").
+function M.controls_section(b, state, a, width, now, extra)
+  if not graph.controls_enabled() then return end
+  local cv = require("agentmap.views.controls")
+  local sum = graph.control_summary(state, a.id)
+  local counts = graph.control_counts_of(state, a.id)
+  local total = counts.pass + counts.block + counts.unknown + counts.live
+  local own = tonumber(sum.own) or 0
+  local function own_line()
+    if own <= 0 then return end
+    b:add({ { "  " }, { t("detail.controls_own", { list = cv.own_list(sum.own_rows) }), "AgentMapDim" } })
+  end
+  if total == 0 and own > 0 then
+    -- 本人の操作だけ：見出しに ✓ ✗ ? の数を出さず、本人の操作の 1 行だけ
+    local head = "■ " .. t("detail.controls_title")
+    local hint = t("detail.controls_hint")
+    b:add("")
+    b:add({ { head, "AgentMapHeader" }, { string.rep(" ", math.max(2, width - 2 - H.dw(head) - H.dw(hint))) },
+      { hint, "AgentMapDim" } })
+    own_line()
+    return
+  end
+  if total == 0 then
+    if a.id ~= "ROOT" then return end
+    local wrapped = extra and extra.wrapped_hooks
+    if wrapped == nil then
+      wrapped = 0
+      for _, h in ipairs(cv.foreign_hooks({ cwd = state.cwd })) do
+        if h.wrapped then wrapped = wrapped + 1 end
+      end
+    end
+    if wrapped == 0 then
+      b:add("")
+      b:add({ { t("detail.controls_none"), "AgentMapDim" } })
+    end
+    return
+  end
+  local cfg = dcfg()
+  b:add("")
+  local head = "■ " .. t("detail.controls_title") .. "   " .. cv.summary_text(sum)
+  local hint = t("detail.controls_hint")
+  b:add({ { head, "AgentMapHeader" }, { string.rep(" ", math.max(2, width - 2 - H.dw(head) - H.dw(hint))) },
+    { hint, "AgentMapDim" } })
+  local shown, rest = 0, 0
+  local maxn = tonumber(cfg.controls_max) or 8
+  for _, c in ipairs(cv.controls_of(state, a.id, "all")) do
+    local cls = cv.class_of(state, c, now)
+    if cls ~= "pass" and cls ~= "own" then
+      if shown >= maxn then
+        rest = rest + 1
+      else
+        shown = shown + 1
+        local tool, target = cv.looked_at(c)
+        local row = " " .. H.fmt_clock(c.ts or c.started_at) .. "  " .. H.fit(cv.label(c), 24) .. " " .. H.fit(tool, 5)
+          .. ((target and target ~= "") and ("  " .. H.oneline(target)) or "")
+        b:add({ { "  " }, { cv.mark(cls), graph.CONTROL_HL[cls] }, { (row:gsub("%s+$", "")) } })
+        local why = cv.why_of(c)
+        local line = t("detail.controls_why", { text = why or t("detail.controls_no_reason") })
+        b:add({ { "      " .. H.truncate(line, math.max(20, math.min(cfg.note_chars or 120, width - 8))),
+          (not why) and "AgentMapDim" or nil } })
+      end
+    end
+  end
+  if rest > 0 then b:add({ { "  " .. t("detail.controls_more", { n = rest }), "AgentMapDim" } }) end
+  local passes = {}
+  for _, r in ipairs(type(sum.rows) == "table" and sum.rows or {}) do
+    local n = tonumber(r.pass) or 0
+    if n > 0 then
+      -- 通過の回だけの平均（時間切れで止められた回は入れない）
+      local avg = r.kind == "hook" and cv.fmt_ms(r.ms_pass_avg) or nil
+      passes[#passes + 1] = avg and t("detail.controls_pass_avg", { name = cv.short_name(r), n = n, ms = avg })
+        or t("detail.controls_pass_item", { name = cv.short_name(r), n = n })
+    end
+  end
+  if #passes > 0 then
+    local mk = graph.control_mark_chars()
+    local line = t("detail.controls_passes", { list = table.concat(passes, " · ") }):gsub("✓", (mk.pass:gsub("%%", "%%%%")), 1)
+    b:add({ { "  " .. line, "AgentMapDim" } })
+  end
+  own_line()
+end
+
 function M.build(state, agent, extra)
   extra = extra or {}
   local cfg = dcfg()
@@ -565,6 +652,9 @@ function M.build(state, agent, extra)
       b:add(segs, link)
     end
   end
+
+  -- 制御（DESIGN-v0.2-controls §6.2）。1 件以上あるときだけ
+  M.controls_section(b, state, a, width, now, extra)
 
   -- 人の確認（HUMAN CHECK）：この箱に付いている質問と、まだ質問されていない要確認
   local cids = checks_for(state, a)

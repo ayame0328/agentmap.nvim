@@ -16,6 +16,8 @@ vim.notify = function(msg, lvl) notes[#notes + 1] = { msg = tostring(msg), lvl =
 local af = require("agentmap")
 local ui = require("agentmap.ui")
 local renderer = require("agentmap.renderer")
+-- 箱の並び（check の箱は子の右）は横向きの図で確かめる（既定は縦。DESIGN-v0.2-vertical 付録 F の 2）
+ui.view.direction = "right"
 
 local function dec(l) return vim.json.decode(l, { luanil = { object = true, array = true } }) end
 local raw = vim.fn.readfile(FIX .. "/hooks_ask.jsonl")
@@ -80,7 +82,7 @@ t.run(":AgentMap <sid>", function() vim.cmd("AgentMap " .. sid) end)
 t.ok(ui.run and ui.run.sid == sid, "run が開いた")
 t.ok(af._watching(), "見張りが動いている")
 local s = ui.run.state
-t.eq(s.sv, 12, "state の版は 12")
+t.eq(s.sv, 13, "state の版は 13")
 local c = s.checks["check:toolu_Q"]
 t.eq(c and c.status, "WAITING", "質問を出したところ：WAITING")
 t.eq(c and c.agent_id, "a2", "子 a2 の要確認に結びつく（名前）")

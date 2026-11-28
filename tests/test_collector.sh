@@ -772,8 +772,9 @@ code, out, err, dt = call(stop_first, *SARGS, "--max-wait", "10", "--record", la
 o = json.loads(out) if out else {}
 r = o.get("reason") or ""
 new = lines()[n0:]
-check(o.get("decision") == "block" and r.startswith("[AgentMap] Instruction from the user, typed in Neovim (AgentMap) while you were working. "
-      "It reaches you now, just before you finish:\n(You were paused by the user for 0 s before this instruction.)\nfix the tests too\n"),
+# 止まっていた秒数は機械の速さで変わる（macOS の CI では 1 s になる）。形だけを確かめる
+check(o.get("decision") == "block" and _re_g.match(_re_g.escape("[AgentMap] Instruction from the user, typed in Neovim (AgentMap) while you were working. "
+      "It reaches you now, just before you finish:\n") + r"\(You were paused by the user for \d+ s before this instruction\.\)\nfix the tests too\n", r) is not None,
       "(gate) mode stop: the gate fix arrives at once, at-its-end text with the paused-for line")
 check([("pause" in l and l["pause"]["phase"]) or ("steer" in l and "steer") or "record" for l in new] == ["record", "hit", "released", "steer"]
       and new[2]["pause"].get("steer_ids") == [sid7], "(gate) record, hit, released (steer_ids), steer")

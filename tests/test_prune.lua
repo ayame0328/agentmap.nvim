@@ -283,9 +283,11 @@ t.run("run: a folder swapped for a link after the check is not followed", functi
   t.ok(exists(d .. "/hooks.jsonl"), "the real run is still there")
   -- (2) 消している途中で、中のフォルダを外へのリンクに差し替える
   write(d .. "/sub/a.txt", "x")
+  local sub_real = uv.fs_realpath(d .. "/sub")
   p = prune.plan({ days = 30, keep_runs = 0, now = NOW })
   prune._race_hook = function(stage, path)
-    if stage == "enter" and path == d .. "/sub" then
+    -- macOS では一時フォルダがリンク越し（/var → /private/var）なので、実体のパスでも比べる
+    if stage == "enter" and (path == d .. "/sub" or path == sub_real) then
       vim.fn.delete(path, "rf")
       uv.fs_symlink(outside .. "/sub", path)
     end

@@ -674,8 +674,10 @@ code, out, err, dt = call(pre_child, *ARGS, "--max-wait", "10", later=(0.3, rm(P
 h = (json.loads(out) if out else {}).get("hookSpecificOutput") or {}
 r = h.get("permissionDecisionReason") or ""
 check(h.get("permissionDecision") == "deny", "(g) resumed with an instruction: deny")
-check(r.startswith("[AgentMap] Steering instruction from the user, typed in Neovim (AgentMap) while you were working:\n"
-                   "(You were paused by the user for 0 s before this instruction.)\nuse docs/v3\n"),
+# 止まっていた秒数は機械の速さで変わる（macOS の CI では 1 s になる）。形だけを確かめる
+import re as _re_g
+check(_re_g.match(_re_g.escape("[AgentMap] Steering instruction from the user, typed in Neovim (AgentMap) while you were working:\n")
+                  + r"\(You were paused by the user for \d+ s before this instruction\.\)\nuse docs/v3\n", r) is not None,
       "(g) the reason has the paused-for line after the header")
 check(r.endswith("in your final report."), "(g) the fixed tail is unchanged")
 new = lines()[n0:]
